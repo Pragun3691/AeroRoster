@@ -13,12 +13,23 @@ import shutil
 import subprocess
 import uuid
 import zipfile
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BASE = "http://127.0.0.1:18081"
 checks = 0
 stale_operations = set()
+RUN_DAY = datetime.now(timezone.utc).date() + timedelta(days=30)
+
+
+def utc_at(day_offset, hour, minute=0):
+    return (datetime(RUN_DAY.year, RUN_DAY.month, RUN_DAY.day, hour, minute, tzinfo=timezone.utc)
+            + timedelta(days=day_offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def date_at(day_offset):
+    return (RUN_DAY + timedelta(days=day_offset)).isoformat()
 
 
 def test_database():
@@ -135,7 +146,7 @@ def main():
         changed = request("PATCH", crew_path + "/activity", {"active": True}, snapshot=changed)
         assert owner in {x["id"] for x in request("GET", f"/api/v1/crew?q={tag}&size=200")["items"]}
         held_path = crew_path + f'/qualifications/{qualification["id"]}'
-        held = request("POST", crew_path + "/qualifications", {"qualificationId": qualification["id"], "validUntil": "2027-12-31"}, 201)
+        held = request("POST", crew_path + "/qualifications", {"qualificationId": qualification["id"], "validUntil": date_at(365)}, 201)
         held_original = held
         held = request("PUT", held_path + "/expiry", {"validUntil": None}, snapshot=held)
         stale("PUT", held_path + "/expiry", {"validUntil": None}, held_original)
@@ -144,7 +155,7 @@ def main():
         request("DELETE", held_path, status=204, snapshot=held)
         held = request("POST", crew_path + "/qualifications", {"qualificationId": qualification["id"], "validUntil": None}, 201)
         assert held["id"] in {x["id"] for x in request("GET", crew_path + "/qualifications")}
-        period_body = {"startTime": "2026-12-28T08:00:00Z", "endTime": "2026-12-28T10:00:00Z", "reason": "Disposable leave"}
+        period_body = {"startTime": utc_at(-2, 8), "endTime": utc_at(-2, 10), "reason": "Disposable leave"}
         period = request("POST", crew_path + "/unavailability", period_body, 201)
         period_original = period
         period_path = crew_path + f'/unavailability/{period["id"]}'
@@ -153,7 +164,7 @@ def main():
         stale("DELETE", period_path, None, period_original)
         assert request("GET", period_path)["reason"] == "Reviewed leave"
         assert request("GET", crew_path + "/unavailability?size=200")["totalElements"] == 1
-        assert request("GET", crew_path + "/unavailability/conflicts?start=2026-12-28T08:00:00Z&end=2026-12-28T10:00:00Z")["conflicts"]
+        assert request("GET", crew_path + f"/unavailability/conflicts?start={utc_at(-2, 8)}&end={utc_at(-2, 10)}")["conflicts"]
         request("POST", crew_path + "/unavailability", period_body, 409)
         request("DELETE", period_path, status=204, snapshot=period)
         plane = request("POST", "/api/v1/aircraft", {"registration": tag, "aircraftTypeId": aircraft_type["id"]}, 201)
@@ -167,7 +178,7 @@ def main():
         plane = request("PATCH", plane_path + "/activity", {"active": True}, snapshot=plane)
         assert plane["id"] in {x["id"] for x in request("GET", f"/api/v1/aircraft?q={tag}&size=200")["items"]}
         details = {"flightNumber": tag, "sourceAirportId": airports[0]["id"], "destinationAirportId": airports[1]["id"],
-                   "aircraftId": plane["id"], "departureTime": "2026-12-30T08:00:00Z", "arrivalTime": "2026-12-30T10:00:00Z"}
+                   "aircraftId": plane["id"], "departureTime": utc_at(0, 8), "arrivalTime": utc_at(0, 10)}
         flight = request("POST", "/api/v1/flights", details, 201)
         flight_path = f'/api/v1/flights/{flight["id"]}'
         flight_original = flight
@@ -182,7 +193,7 @@ def main():
         request("POST", "/api/v1/assignments", assignment_body, 409)
         cover = request("GET", flight_path + "/coverage")
         assert not cover["minimumStaffingSatisfied"] and cover["policyNotice"]
-        duty_period = {"startTime": "2026-12-30T08:00:00Z", "endTime": "2026-12-30T09:00:00Z", "reason": "Conflict probe"}
+        duty_period = {"startTime": utc_at(0, 8), "endTime": utc_at(0, 9), "reason": "Conflict probe"}
         request("POST", crew_path + "/unavailability", duty_period, 409)
         assignment_path = f'/api/v1/assignments/{assignment["id"]}'
         cancelled = request("PUT", assignment_path + "/cancellation", {}, snapshot=assignment)
@@ -199,7 +210,8 @@ def main():
         flight = request("PUT", flight_path + "/cancellation", {}, snapshot=flight)
         stale("PUT", flight_path + "/cancellation", {}, cancellation_original)
         assert request("GET", flight_path)["status"] == "CANCELLED"
-        past = {**details, "flightNumber": tag + "P", "departureTime": "2026-11-17T08:00:00Z", "arrivalTime": "2026-11-17T10:00:00Z"}
+        # Intentionally historical flight (always in the past) for COMPLETED transition checks.
+        past = {**details, "flightNumber": tag + "P", "departureTime": utc_at(-35, 8), "arrivalTime": utc_at(-35, 10)}
         completed_flight = request("POST", "/api/v1/flights", past, 201)
         completed_path = f'/api/v1/flights/{completed_flight["id"]}'
         status_original = completed_flight

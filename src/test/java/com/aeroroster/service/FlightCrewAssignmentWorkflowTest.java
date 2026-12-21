@@ -414,4 +414,29 @@ class FlightCrewAssignmentWorkflowTest {
         assertEquals(AssignmentStatus.ACTIVE, afterAttempt.status());
         assertEquals(initialVersion, afterAttempt.version());
     }
+
+    @Test
+    @DisplayName("19. Post-departure cancellation remains allowed on non-COMPLETED flights; replacement reassignment is blocked")
+    void test19_postDepartureCancellationAllowedWhileReassignmentBlocked() {
+        // FixedClockConfiguration instant is 2026-11-18T12:00:00Z; flight departed at 10:00Z but is still SCHEDULED.
+        FlightView flight = createEmptyFlight("WF-POSTDEP", "VT-AR101", "2026-11-18T10:00:00Z", "2026-11-18T13:00:00Z");
+        com.aeroroster.persistence.entity.DutyAssignment existing = new com.aeroroster.persistence.entity.DutyAssignment();
+        existing.setCrew(crew.findByLicenseNo("DEMO-P-001").orElseThrow());
+        existing.setFlight(entityManager.getReference(com.aeroroster.persistence.entity.Flight.class, flight.id()));
+        existing.setAssignedRole(CrewRole.PILOT);
+        existing.setDutyStartTime(Instant.parse("2026-11-18T09:00:00Z"));
+        existing.setDutyEndTime(Instant.parse("2026-11-18T13:30:00Z"));
+        existing = assignments.saveAndFlush(existing);
+        Long assignmentId = existing.getId();
+
+        // Cancellation stays permitted for operational correction while flight is not COMPLETED.
+        AssignmentView cancelled = duties.cancel(assignmentId, new ExpectedVersion(assignmentId, existing.getVersion()));
+        assertEquals(AssignmentStatus.CANCELLED, cancelled.status());
+
+        // Reassigning after departure is rejected without creating a replacement row.
+        assertThrows(AssignmentRejectedException.class,
+                () -> duties.reassign(assignmentId, new ExpectedVersion(assignmentId, cancelled.version())));
+        assertEquals(1, duties.historyForFlight(flight.id()).size());
+        assertTrue(duties.forFlight(flight.id()).isEmpty());
+    }
 }

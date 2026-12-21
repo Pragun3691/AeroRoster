@@ -280,3 +280,13 @@ The system enforces **illustrative academic scheduling limits** implemented in J
    - When a 409 `STALE_VERSION` conflict is encountered, the user draft is retained in the form with a disabled submission action. The user must manually reload the fresh record to apply updates.
 4. **Environment Isolation:**
    - Verification operations strictly target the isolated PostgreSQL cluster on port 15432 (`aeroroster_test`). The developer database on port 5432 (`aeroroster_dev`) is never accessed.
+
+---
+
+## Addendum (2026-12-22 — Historical Accuracy Notes)
+
+- This document records **historical Phase 3.11 verification outcomes** on `feature/frontend-dashboard` (`3958225`); those checks were not re-executed as part of T02D.
+- Earlier text mentioning `12 hours` / `PT12H` rest and `DGCA CAR` compliance was inaccurate; actual default minimum rest in `SchedulingPolicy` is **`PT10H` (10 hours)** under an **illustrative academic policy** (not certified aviation regulation).
+- Rejection code strings mentioned in the historical summary (such as `UNAVAILABLE_CREW`, `UNQUALIFIED_CREW`, `FLIGHT_CANCELLED`, `DUTY_TIME_EXCEEDED`) are **not** exact `SchedulingReasonCode` enum values; the real OpenAPI 1.1.0 enum values are `CREW_UNAVAILABLE`, `MISSING_QUALIFICATION`, `FLIGHT_NOT_SCHEDULED`, `ROLLING_24_HOUR_LIMIT`, `ROLLING_7_DAY_LIMIT`, and `UTC_DAILY_DUTY_LIMIT`.
+- Post-T02A pre-departure rejection reuses the existing frozen OpenAPI 1.1.0 enum value **`FLIGHT_NOT_SCHEDULED`** (deliberate contract compatibility choice; no `openapi.json` change).
+- Post-T02A cancellation semantics: cancelling an assignment on a `COMPLETED` flight is rejected (`409 BUSINESS_CONFLICT`), while cancelling on a non-`COMPLETED` flight (even after departure) remains permitted for operational correction without creating replacement assignments.

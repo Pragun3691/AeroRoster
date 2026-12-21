@@ -253,12 +253,23 @@ function AssignForm({
     }
   }
 
+  const selectedFlight = flights.find(x => x.id === v.flightId)
+  const selectedFlightBlocked =
+    selectedFlight !== undefined &&
+    (selectedFlight.status !== 'SCHEDULED' || Date.parse(selectedFlight.departureTime) <= Date.now())
+
   return (
     <div className="space-y-6">
       <LiveHeader title="Review assignment" />
       <p className="text-xs text-muted">
         Preview does not reserve a slot. The backend rechecks all scheduling rules at assignment time.
       </p>
+
+      {selectedFlightBlocked && (
+        <div role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+          Flight {selectedFlight.flightNumber} is {selectedFlight.status !== 'SCHEDULED' ? selectedFlight.status.toLowerCase() : 'at or past its scheduled departure time'} (UTC). New assignments are disabled; backend rules remain authoritative.
+        </div>
+      )}
 
       {error && <Failure error={error} />}
 
@@ -305,7 +316,7 @@ function AssignForm({
             />
           </fieldset>
           <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-line mt-5">
-            <Button type="submit" disabled={busy}>
+            <Button type="submit" disabled={busy || selectedFlightBlocked}>
               {busy ? 'Checking...' : 'Check eligibility'}
             </Button>
             <Button secondary disabled={busy} onClick={back}>
@@ -337,8 +348,11 @@ function Detail({ id }: { id: number }) {
   const load = useMemo(
     () => async () => {
       const x = (await assignmentService.get(id)).data
-      const coverage = (await flightService.coverage(x.flightId)).data
-      return { x, coverage }
+      const [coverage, flight] = await Promise.all([
+        flightService.coverage(x.flightId),
+        flightService.get(x.flightId),
+      ])
+      return { x, coverage: coverage.data, flight: flight.data }
     },
     [id]
   )
@@ -349,6 +363,11 @@ function Detail({ id }: { id: number }) {
     state.reload()
   }
   const x = state.data?.x
+  const flight = state.data?.flight
+  const cancelBlocked = flight?.status === 'COMPLETED'
+  const reassignBlocked =
+    flight !== undefined &&
+    (flight.status !== 'SCHEDULED' || Date.parse(flight.departureTime) <= Date.now())
 
   return (
     <div className="space-y-6">
@@ -374,12 +393,29 @@ function Detail({ id }: { id: number }) {
               Cancellation retains history. Reassignment creates a new record for the same crew, flight and role after cancellation; backend eligibility applies.
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-line">
-              <Button
-                secondary
-                onClick={() => setAction(x.status === 'ACTIVE' ? 'cancel' : 'reassign')}
-              >
-                {x.status === 'ACTIVE' ? 'Review cancellation' : 'Review reassignment'}
-              </Button>
+              {x.status === 'ACTIVE' ? (
+                <Button
+                  secondary
+                  disabled={cancelBlocked}
+                  onClick={() => setAction('cancel')}
+                >
+                  Review cancellation
+                </Button>
+              ) : (
+                <Button
+                  secondary
+                  disabled={reassignBlocked}
+                  onClick={() => setAction('reassign')}
+                >
+                  Review reassignment
+                </Button>
+              )}
+              {x.status === 'ACTIVE' && cancelBlocked && (
+                <span className="text-xs text-muted">Flight is completed; assignment cannot be cancelled.</span>
+              )}
+              {x.status !== 'ACTIVE' && reassignBlocked && (
+                <span className="text-xs text-muted">Reassignment is blocked for terminal or departed flights.</span>
+              )}
             </div>
           </Panel>
 

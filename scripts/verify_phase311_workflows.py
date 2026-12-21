@@ -42,9 +42,26 @@ import time
 
 import uuid
 
+from datetime import datetime, timedelta, timezone
+
 from urllib.error import HTTPError
 
 from urllib.request import Request, urlopen
+
+RUN_DAY = datetime.now(timezone.utc).date() + timedelta(days=30)
+
+
+def utc_at(day_offset, hour, minute=0):
+    return (datetime(RUN_DAY.year, RUN_DAY.month, RUN_DAY.day, hour, minute, tzinfo=timezone.utc)
+            + timedelta(days=day_offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def date_at(day_offset):
+    return (RUN_DAY + timedelta(days=day_offset)).isoformat()
+
+
+def expired_date():
+    return (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat()
 
 
 
@@ -548,9 +565,9 @@ def run_all_workflows():
 
         "aircraftId": ac_id,
 
-        "departureTime": "2026-12-25T06:00:00Z",
+        "departureTime": utc_at(0, 6),
 
-        "arrivalTime": "2026-12-25T08:00:00Z"
+        "arrivalTime": utc_at(0, 8)
 
     }
 
@@ -594,15 +611,15 @@ def run_all_workflows():
 
     fl_body_updated = dict(fl_body)
 
-    fl_body_updated["departureTime"] = "2026-12-25T06:30:00Z"
+    fl_body_updated["departureTime"] = utc_at(0, 6, 30)
 
-    fl_body_updated["arrivalTime"] = "2026-12-25T08:30:00Z"
+    fl_body_updated["arrivalTime"] = utc_at(0, 8, 30)
 
     status, updated_fl, _ = http("PUT", f"/flights/{fl_id}", body=fl_body_updated, expected_status=200,
 
                                  expected_version=f"{fl_id}:{fl_rec['version']}")
 
-    check(updated_fl["departureTime"] == "2026-12-25T06:30:00Z", "Departure time updated")
+    check(updated_fl["departureTime"] == utc_at(0, 6, 30), "Departure time updated")
 
 
 
@@ -646,7 +663,7 @@ def run_all_workflows():
 
     # Grant qualification with future expiry
 
-    grant_body = {"qualificationId": pilot_req, "validUntil": "2027-12-31"}
+    grant_body = {"qualificationId": pilot_req, "validUntil": date_at(365)}
 
     status, granted_q, loc = http("POST", f"/crew/{crew_id}/qualifications", body=grant_body, expected_status=201)
 
@@ -654,7 +671,7 @@ def run_all_workflows():
 
     check(loc == f"/api/v1/crew/{crew_id}/qualifications/{pilot_req}", "Grant location header uses requirement ID")
 
-    check(granted_q["validUntil"] == "2027-12-31", "Valid until date stored correctly")
+    check(granted_q["validUntil"] == date_at(365), "Valid until date stored correctly")
 
 
 
@@ -674,11 +691,11 @@ def run_all_workflows():
 
     status, updated_q, _ = http("PUT", f"/crew/{crew_id}/qualifications/{pilot_req}/expiry",
 
-                                body={"validUntil": "2028-06-30"}, expected_status=200,
+                                body={"validUntil": date_at(545)}, expected_status=200,
 
                                 expected_version=q_ver_header)
 
-    check(updated_q["validUntil"] == "2028-06-30", "Qualification expiry updated to 2028-06-30")
+    check(updated_q["validUntil"] == date_at(545), f"Qualification expiry updated to {date_at(545)}")
 
 
 
@@ -702,11 +719,11 @@ def run_all_workflows():
 
     status, reset_q, _ = http("PUT", f"/crew/{crew_id}/qualifications/{pilot_req}/expiry",
 
-                              body={"validUntil": "2027-12-31"}, expected_status=200,
+                              body={"validUntil": date_at(365)}, expected_status=200,
 
                               expected_version=q_ver_header3)
 
-    check(reset_q["validUntil"] == "2027-12-31", "Qualification expiry reset to 2027-12-31")
+    check(reset_q["validUntil"] == date_at(365), f"Qualification expiry reset to {date_at(365)}")
 
     print("[Workflow 3] PASSED: Qualification grant, expiry updates, null clearance verified.")
 
@@ -746,7 +763,7 @@ def run_all_workflows():
 
         http("POST", f"/crew/{c_rec['id']}/qualifications",
 
-             body={"qualificationId": qual_req, "validUntil": "2027-12-31"}, expected_status=201)
+             body={"qualificationId": qual_req, "validUntil": date_at(365)}, expected_status=201)
 
         return c_rec["id"]
 
@@ -774,9 +791,9 @@ def run_all_workflows():
 
         "aircraftId": ac_id,
 
-        "departureTime": "2026-12-26T06:00:00Z",
+        "departureTime": utc_at(1, 6),
 
-        "arrivalTime": "2026-12-26T08:00:00Z"
+        "arrivalTime": utc_at(1, 8)
 
     }
 
@@ -798,9 +815,9 @@ def run_all_workflows():
 
     check("Illustrative academic scheduling policy" in elig_decision["policyNotice"], "Illustrative policy notice present")
 
-    check(elig_decision["dutyWindow"]["start"] == "2026-12-26T05:00:00Z", "Preflight buffer 1h applied: 05:00")
+    check(elig_decision["dutyWindow"]["start"] == utc_at(1, 5), "Preflight buffer 1h applied: 05:00")
 
-    check(elig_decision["dutyWindow"]["end"] == "2026-12-26T08:30:00Z", "Postflight buffer 30m applied: 08:30")
+    check(elig_decision["dutyWindow"]["end"] == utc_at(1, 8, 30), "Postflight buffer 30m applied: 08:30")
 
 
 
@@ -920,13 +937,13 @@ def run_all_workflows():
 
     print("\n--- [Workflow 5] Unavailability & Duty Conflict Lifecycle ---")
 
-    # Create unavailability for Copilot overlapping on 2026-12-28
+    # Create unavailability for Copilot overlapping on day +3
 
     unav_body = {
 
-        "startTime": "2026-12-28T04:00:00Z",
+        "startTime": utc_at(3, 4),
 
-        "endTime": "2026-12-28T12:00:00Z",
+        "endTime": utc_at(3, 12),
 
         "reason": f"Medical checkup {run_prefix}"
 
@@ -942,7 +959,7 @@ def run_all_workflows():
 
     # Query period overlap conflicts endpoint
 
-    _, conflict_view, _ = http("GET", f"/crew/{copilot_id}/unavailability/conflicts?start=2026-12-28T05:00:00Z&end=2026-12-28T07:00:00Z")
+    _, conflict_view, _ = http("GET", f"/crew/{copilot_id}/unavailability/conflicts?start={utc_at(3, 5)}&end={utc_at(3, 7)}")
 
     check(conflict_view["conflicts"] is True, "Period overlap conflicts check reports true")
 
@@ -960,9 +977,9 @@ def run_all_workflows():
 
         "aircraftId": ac_id,
 
-        "departureTime": "2026-12-28T06:00:00Z",
+        "departureTime": utc_at(3, 6),
 
-        "arrivalTime": "2026-12-28T08:00:00Z"
+        "arrivalTime": utc_at(3, 8)
 
     }
 
@@ -988,9 +1005,9 @@ def run_all_workflows():
 
     updated_unav_body = {
 
-        "startTime": "2026-12-28T04:00:00Z",
+        "startTime": utc_at(3, 4),
 
-        "endTime": "2026-12-28T10:00:00Z",
+        "endTime": utc_at(3, 10),
 
         "reason": f"Rescheduled checkup {run_prefix}"
 
@@ -1086,7 +1103,7 @@ def run_all_workflows():
 
     status, exp_q, _ = http("POST", f"/crew/{c_unq['id']}/qualifications",
 
-                            body={"qualificationId": pilot_req, "validUntil": "2026-11-01"},
+                            body={"qualificationId": pilot_req, "validUntil": expired_date()},
 
                             expected_status=201)
 
@@ -1110,9 +1127,9 @@ def run_all_workflows():
 
         "aircraftId": ac_id2,
 
-        "departureTime": "2026-12-28T07:00:00Z", # Duty starts 06:00, overlapping with fl_unav duty (05:00 - 08:30)
+        "departureTime": utc_at(3, 7), # Duty starts 06:00, overlapping with fl_unav duty (05:00 - 08:30)
 
-        "arrivalTime": "2026-12-28T09:00:00Z"
+        "arrivalTime": utc_at(3, 9)
 
     }
 
@@ -1140,9 +1157,9 @@ def run_all_workflows():
 
         "aircraftId": ac_id,
 
-        "departureTime": "2026-12-28T12:00:00Z", # Duty starts 11:00, previous duty ended 08:30 -> rest is 2.5h < 10h
+        "departureTime": utc_at(3, 12), # Duty starts 11:00, previous duty ended 08:30 -> rest is 2.5h < 10h
 
-        "arrivalTime": "2026-12-28T14:00:00Z"
+        "arrivalTime": utc_at(3, 14)
 
     }
 
@@ -1168,7 +1185,7 @@ def run_all_workflows():
 
         "flightNumber": f"FL-{run_prefix[:4]}24A", "sourceAirportId": del_id, "destinationAirportId": bom_id,
 
-        "aircraftId": ac_id, "departureTime": "2026-12-20T01:00:00Z", "arrivalTime": "2026-12-20T05:30:00Z"
+        "aircraftId": ac_id, "departureTime": utc_at(-5, 1), "arrivalTime": utc_at(-5, 5, 30)
 
     }
 
@@ -1184,7 +1201,7 @@ def run_all_workflows():
 
         "flightNumber": f"FL-{run_prefix[:4]}24B", "sourceAirportId": del_id, "destinationAirportId": bom_id,
 
-        "aircraftId": ac_id, "departureTime": "2026-12-20T17:00:00Z", "arrivalTime": "2026-12-20T21:30:00Z"
+        "aircraftId": ac_id, "departureTime": utc_at(-5, 17), "arrivalTime": utc_at(-5, 21, 30)
 
     }
 
@@ -1204,13 +1221,11 @@ def run_all_workflows():
 
     for day_i in range(10, 15):
 
-        d_str = f"2027-01-{day_i:02d}"
-
         fl_wk = {
 
             "flightNumber": f"FL-{run_prefix[:4]}W{day_i}", "sourceAirportId": del_id, "destinationAirportId": bom_id,
 
-            "aircraftId": ac_id2, "departureTime": f"{d_str}T01:00:00Z", "arrivalTime": f"{d_str}T07:30:00Z"
+            "aircraftId": ac_id2, "departureTime": utc_at(day_i, 1), "arrivalTime": utc_at(day_i, 7, 30)
 
         }
 
@@ -1226,7 +1241,7 @@ def run_all_workflows():
 
         "flightNumber": f"FL-{run_prefix[:4]}W15", "sourceAirportId": del_id, "destinationAirportId": bom_id,
 
-        "aircraftId": ac_id2, "departureTime": "2027-01-15T01:00:00Z", "arrivalTime": "2027-01-15T07:30:00Z"
+        "aircraftId": ac_id2, "departureTime": utc_at(15, 1), "arrivalTime": utc_at(15, 7, 30)
 
     }
 

@@ -145,6 +145,23 @@ function AssignmentWorkflow({
 
   const [cancelBusy, setCancelBusy] = useState<number | null>(null)
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    setNowMs(Date.now())
+    const depMs = Date.parse(flight.departureTime)
+    if (!Number.isFinite(depMs)) return
+    const delay = depMs - Date.now()
+    if (delay <= 0) return
+    // Cap setTimeout delay to signed 32-bit int max (~24.8 days) to prevent immediate overflow firing.
+    const timeoutMs = Math.min(delay + 25, 2_147_483_647)
+    const timer = window.setTimeout(() => setNowMs(Date.now()), timeoutMs)
+    return () => window.clearTimeout(timer)
+  }, [flight.departureTime])
+
+  const departureMs = Date.parse(flight.departureTime)
+  const hasDeparted = Number.isFinite(departureMs) && departureMs <= nowMs
+  const canAssign = flight.status === 'SCHEDULED' && !hasDeparted
 
   async function handleCancel(assignment: AssignmentView) {
     setCancelBusy(assignment.id)
@@ -426,17 +443,23 @@ function AssignmentWorkflow({
 
       {/* Guided Role-Specific Assignment Section (Feature C & D) */}
       <Panel title="Guided role-specific crew assignment">
-        {flight.status !== 'SCHEDULED' ? (
+        {!canAssign ? (
           <div
             role="status"
-            data-testid="terminal-flight-notice"
+            data-testid={flight.status !== 'SCHEDULED' ? 'terminal-flight-notice' : 'departed-flight-notice'}
             className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700"
           >
             <p className="font-semibold text-ink">
-              Flight {flight.flightNumber} is {flight.status.toLowerCase()} (read-only).
+              {flight.status !== 'SCHEDULED'
+                ? `Flight ${flight.flightNumber} is ${flight.status.toLowerCase()} (read-only).`
+                : `Flight ${flight.flightNumber} has reached or passed its scheduled departure time (${utcDisplay(flight.departureTime)}).`}
             </p>
             <p className="mt-1 text-xs text-muted">
-              Only scheduled flights before their departure time can receive new crew assignments. Existing assignment records remain visible below for audit history.
+              {flight.status === 'COMPLETED'
+                ? 'Only scheduled flights before their departure time can receive new crew assignments, and completed-flight assignments cannot be cancelled. Historical records remain visible below.'
+                : flight.status !== 'SCHEDULED'
+                  ? 'Only scheduled flights before their departure time can receive new crew assignments. Existing assignment records remain visible below for audit history.'
+                  : 'New assignments and reassignments are blocked at or after scheduled departure. Existing assignment history remains visible below, and cancellation of active assignments stays available while the flight is not completed.'}
             </p>
           </div>
         ) : (
