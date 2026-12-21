@@ -111,7 +111,7 @@ Tested 9 strict domain policy constraints:
 3. **Inactive Aircraft Scheduling:** Attempted flight scheduling with inactive aircraft; verified HTTP 409 rejection.
 4. **Overlapping Aircraft Scheduling:** Attempted flight scheduling overlapping another flight on the same aircraft; verified HTTP 409 rejection (`Aircraft is already scheduled during this interval`).
 5. **Assignment to Cancelled Flight:** Attempted crew assignment to cancelled flight; verified HTTP 409 rejection (`FLIGHT_CANCELLED`).
-6. **Rest Period Violation:** Attempted assignment with only 4 hours rest after prior duty (minimum required: 12 hours); verified HTTP 409 rejection (`INSUFFICIENT_REST`).
+6. **Rest Period Violation:** Attempted assignment with only 4 hours rest after prior duty (default illustrative minimum rest in `SchedulingPolicy`: **10 hours / `PT10H`**; *historical doc note corrected from 12 hours*); verified HTTP 409 rejection (`INSUFFICIENT_REST`).
 7. **Rolling 24-Hour Duty Limit:** Attempted consecutive duty bringing 24-hour accumulated duty to 11h 30m (limit: 10h 0m); verified HTTP 409 rejection (`DUTY_TIME_EXCEEDED` / `ROLLING_24_HOUR_LIMIT`).
 8. **Rolling 7-Day Duty Limit:** Configured cumulative duties totaling 42 hours across rolling 7-day window (limit: 40h 0m); verified HTTP 409 rejection (`DUTY_TIME_EXCEEDED` / `ROLLING_7_DAY_LIMIT`).
 9. **Optimistic Locking Stale Version:** Attempted crew update with invalid `X-Expected-Version`; verified HTTP 409 rejection (`STALE_VERSION`) and verified database record remained unmodified.
@@ -160,7 +160,7 @@ Executed via `scripts/verify_phase311_browser_e2e.py` using headless Chrome agai
 ### UI-4: Duty Assignment & Eligibility Verification (Assertions 21–27)
 - Navigated to `/assignments` via SPA navigation bar.
 - Selected flight and crew member for assignment.
-- Verified live eligibility evaluation card: green "Eligible" indicator, policy notice ("DGCA CAR Section 7 compliant illustrative policy"), and computed duty window (pre-flight 1h, post-flight 30m).
+- Verified live eligibility evaluation card: green "Eligible" indicator, illustrative academic policy notice ("Illustrative academic scheduling policy. Not certified aviation regulations."), and computed duty window (pre-flight 1h, post-flight 30m).
 - Confirmed assignment creation.
 - Verified assignment appeared in flight assignment history table with "Active" badge.
 - Verified PostgreSQL persistence in `duty_assignment`.
@@ -209,16 +209,16 @@ All screenshots are stored in `target/phase311-screenshots/` and verified for vi
 
 ## Scheduling Policy & Domain Rules Verification
 
-The system enforces Indian DGCA CAR Section 7 Series J illustrative scheduling limits implemented in Java (`com.aeroroster.domain.scheduling.*`):
+The system enforces **illustrative academic scheduling limits** implemented in Java (`com.aeroroster.domain.scheduling.SchedulingPolicy`). They are **not** certified DGCA, FAA, or other regulatory limits:
 
 1. **Briefing and Debriefing Duty Windows:**
-   - Pre-flight duty window: 60 minutes (`PT1H0M`) before scheduled departure.
+   - Pre-flight duty window: 60 minutes (`PT1H`) before scheduled departure.
    - Post-flight duty window: 30 minutes (`PT30M`) after scheduled arrival.
-   - Enforced by `DutyWindow.forFlight(flight)`.
+   - Enforced by `SchedulingPolicy.dutyWindow(departure, arrival)`.
 
 2. **Minimum Rest Period:**
-   - 12 hours minimum rest (`PT12H`) required between the end of one duty window and the start of the next.
-   - Enforced by `DutyRules.violatesRestPeriod(window, dutyHistory)`.
+   - **10 hours minimum rest (`PT10H`)** required between the end of one duty window and the start of the next *(corrected from earlier 12h typo)*.
+   - Enforced by `DutyRules.evaluate(...)` against `SchedulingPolicy.minimumRest()`.
    - Verified via Workflow 6 check 6 (rejected when gap was 4 hours).
 
 3. **Rolling 24-Hour Duty Limit:**
@@ -265,7 +265,7 @@ The system enforces Indian DGCA CAR Section 7 Series J illustrative scheduling l
 
 ### API Contract Baseline
 - `docs/API_V1_BASELINE.sha256`: `45d2a626ed957b1372233920a2480e41b1aef22fe67137d57c8714d6929114db`
-- LF-normalized SHA-256 of `docs/openapi.yaml`: `45d2a626ed957b1372233920a2480e41b1aef22fe67137d57c8714d6929114db`
+- LF-normalized SHA-256 of `src/main/resources/static/api/v1/openapi.json`: `45d2a626ed957b1372233920a2480e41b1aef22fe67137d57c8714d6929114db` *(corrected from nonexistent `docs/openapi.yaml` path)*
 - Contract freeze status: **UNMODIFIED**
 
 ---
@@ -273,7 +273,7 @@ The system enforces Indian DGCA CAR Section 7 Series J illustrative scheduling l
 ## Known Operational Boundaries & Scope Limitations
 
 1. **Illustrative Legal Limits:**
-   - Flight duty and rest limits are configurable illustrative models based on DGCA CAR guidelines. They are not legal advice and must be explicitly displayed as illustrative in user-facing reports.
+   - Flight duty and rest limits are configurable illustrative academic settings (`SchedulingPolicy.NOTICE`). They are not legal advice or certified regulatory rules and must be explicitly labeled as illustrative in user-facing reports.
 2. **Flight-Scoped Duty Assignments:**
    - In accordance with the OpenAPI 1.1.0 contract freeze, duty assignments are queried per-flight (`GET /api/v1/flights/{id}/assignments`) or per-crew (`GET /api/v1/crew/{id}/assignments`). There is no global unpaginated assignment search.
 3. **Optimistic Locking Draft Retention:**

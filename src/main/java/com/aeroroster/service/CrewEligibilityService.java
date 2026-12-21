@@ -11,6 +11,7 @@ import com.aeroroster.persistence.repository.*;
 import com.aeroroster.service.dto.AssignmentRequest;
 import com.aeroroster.service.dto.EligibilityDecision;
 import com.aeroroster.service.validation.ServiceValidation;
+import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -34,11 +35,13 @@ public class CrewEligibilityService {
     private final DutyRules dutyRules;
     private final ServiceTransactions transactions;
     private final ServiceValidation validation;
+    private final Clock clock;
 
     public CrewEligibilityService(CrewRepository crew, FlightRepository flights,
             CrewQualificationRepository qualifications, DutyAssignmentRepository assignments,
             CrewUnavailabilityRepository unavailability, SchedulingPolicy policy, DutyLoadCalculator calculator,
-            DutyRules dutyRules, ServiceTransactions transactions, ServiceValidation validation) {
+            DutyRules dutyRules, ServiceTransactions transactions, ServiceValidation validation,
+            Clock clock) {
         this.crew = crew;
         this.flights = flights;
         this.qualifications = qualifications;
@@ -49,6 +52,7 @@ public class CrewEligibilityService {
         this.dutyRules = dutyRules;
         this.transactions = transactions;
         this.validation = validation;
+        this.clock = clock;
     }
 
     /** Advisory preview. Assignment writes always evaluate again under parent row locks. */
@@ -76,6 +80,8 @@ public class CrewEligibilityService {
         }
         if (flight.getStatus() != FlightStatus.SCHEDULED) {
             reasons.add(reason(FLIGHT_NOT_SCHEDULED, "Only scheduled flights can receive assignments"));
+        } else if (!flight.getDepartureTime().isAfter(clock.instant())) {
+            reasons.add(reason(FLIGHT_NOT_SCHEDULED, "New assignments are only allowed before the flight's scheduled departure time"));
         }
         if (!flight.getAircraft().isActive()) {
             reasons.add(reason(AIRCRAFT_INACTIVE, "Aircraft must be active"));

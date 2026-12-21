@@ -29,8 +29,8 @@ AeroRoster solves the complex logistical challenge of airline crew scheduling by
 - **PostgreSQL 17** — Relational database with strict referential integrity.
 - **Flyway 10** — Versioned database schema migrations (`V1`, `V2`, `V3`).
 - **Hibernate / JPA** — Object-relational mapping with optimistic locking (`@Version`).
-- **OpenAPI 3.0 / Swagger** — Frozen API specification with interactive documentation at `/api-docs/index.html`.
-- **JUnit 5 / MockMvc** — 203 automated backend tests (unit, integration, concurrency, security).
+- **OpenAPI 3.0 / Swagger** — Frozen API specification at `src/main/resources/static/api/v1/openapi.json` with local documentation viewer at `/api-docs/index.html`.
+- **JUnit 5 / MockMvc** — Automated backend test suite (unit, integration, concurrency, security). Verified baseline at `a823bae`: 203/203 passed on isolated `aeroroster_test`.
 
 ### Frontend
 - **React 18** — Component-based Single Page Application.
@@ -38,7 +38,7 @@ AeroRoster solves the complex logistical challenge of airline crew scheduling by
 - **Vite 6** — Lightning-fast development server and production bundler.
 - **TailwindCSS 3** — AeroRoster design system (deep navy, slate, restrained teal).
 - **Lucide React** — Modern, accessible iconography.
-- **Vitest & React Testing Library** — 181 automated frontend unit and integration tests.
+- **Vitest & React Testing Library** — Automated frontend unit and integration tests. Verified baseline at `a823bae`: 181/181 passed.
 
 ---
 
@@ -226,7 +226,7 @@ Database schema versioning is managed via Flyway migrations located in `src/main
    - Aircraft type-rating qualification checks.
    - Rest period verification (enforces mandatory rest periods between consecutive duty shifts).
    - Conflict detection preventing double-booking of pilots or cabin crew.
-   - Atomic multi-member assignment submission with optimistic version tokens.
+   - Single-crew-per-transaction assignment submission (`POST /api/v1/assignments`) with advisory eligibility preview and server-side revalidation under row locks. *(There is no atomic multi-crew batch endpoint in API 1.1.0.)*
 
 4. **Crew Directory & Qualifications (`/crew`)**
    - Profile management with licence numbers, flight experience hours, and status.

@@ -45,6 +45,19 @@ interface PageData {
   types: AircraftTypeView[]
 }
 
+function formatDuration(iso: string): string {
+  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/.exec(iso)
+  if (!match) return iso
+  const hours = Number(match[1] ?? 0)
+  const minutes = Number(match[2] ?? 0)
+  const seconds = Number(match[3] ?? 0)
+  const parts: string[] = []
+  if (hours > 0) parts.push(`${hours}h`)
+  if (minutes > 0) parts.push(`${minutes}m`)
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`)
+  return parts.join(' ')
+}
+
 export function FlightCrewAssignmentPage() {
   const { flightId } = useParams()
   const navigate = useNavigate()
@@ -391,14 +404,18 @@ function AssignmentWorkflow({
                   </div>
                   <div className="pt-2 border-t border-line flex items-center justify-between">
                     <span className="text-xs text-muted">ID: {a.id}</span>
-                    <Button
-                      secondary
-                      className="text-xs py-1 px-2 text-red-600 hover:text-red-700"
-                      disabled={cancelBusy === a.id}
-                      onClick={() => handleCancel(a)}
-                    >
-                      {cancelBusy === a.id ? 'Cancelling...' : 'Cancel assignment'}
-                    </Button>
+                    {flight.status === 'COMPLETED' ? (
+                      <span className="text-xs text-muted">Flight completed (read-only)</span>
+                    ) : (
+                      <Button
+                        secondary
+                        className="text-xs py-1 px-2 text-red-600 hover:text-red-700"
+                        disabled={cancelBusy === a.id}
+                        onClick={() => handleCancel(a)}
+                      >
+                        {cancelBusy === a.id ? 'Cancelling...' : 'Cancel assignment'}
+                      </Button>
+                    )}
                   </div>
                 </div>
               )
@@ -409,57 +426,74 @@ function AssignmentWorkflow({
 
       {/* Guided Role-Specific Assignment Section (Feature C & D) */}
       <Panel title="Guided role-specific crew assignment">
-        <p className="text-xs text-muted mb-4">
-          Select eligible candidates from role-specific dropdowns. The backend validates qualifications, duty windows, rest intervals, and availability before assignment.
-        </p>
+        {flight.status !== 'SCHEDULED' ? (
+          <div
+            role="status"
+            data-testid="terminal-flight-notice"
+            className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700"
+          >
+            <p className="font-semibold text-ink">
+              Flight {flight.flightNumber} is {flight.status.toLowerCase()} (read-only).
+            </p>
+            <p className="mt-1 text-xs text-muted">
+              Only scheduled flights before their departure time can receive new crew assignments. Existing assignment records remain visible below for audit history.
+            </p>
+          </div>
+        ) : (
+          <>
+            <p className="text-xs text-muted mb-4">
+              Select eligible candidates from role-specific dropdowns. Each assignment is submitted and validated individually in its own backend transaction (qualifications, duty windows, rest intervals, and availability).
+            </p>
 
-        <div className="space-y-6">
-          {/* Slot: Pilot in Command */}
-          <RoleAssignmentSlot
-            slotTitle="Captain / Pilot in Command (PILOT)"
-            role="PILOT"
-            flight={flight}
-            crewList={crew}
-            activeAssignments={activeAssignments}
-            onAssigned={() => {
-              reload()
-              setNotification({ type: 'success', message: 'Captain / Pilot successfully assigned.' })
-            }}
-          />
+            <div className="space-y-6">
+              {/* Slot: Pilot in Command */}
+              <RoleAssignmentSlot
+                slotTitle="Captain / Pilot in Command (PILOT)"
+                role="PILOT"
+                flight={flight}
+                crewList={crew}
+                activeAssignments={activeAssignments}
+                onAssigned={() => {
+                  reload()
+                  setNotification({ type: 'success', message: 'Captain / Pilot successfully assigned.' })
+                }}
+              />
 
-          {/* Slot: First Officer / Co-Pilot */}
-          <RoleAssignmentSlot
-            slotTitle="First Officer / Co-Pilot (COPILOT)"
-            role="COPILOT"
-            flight={flight}
-            crewList={crew}
-            activeAssignments={activeAssignments}
-            onAssigned={() => {
-              reload()
-              setNotification({ type: 'success', message: 'First Officer / Co-Pilot successfully assigned.' })
-            }}
-          />
+              {/* Slot: First Officer / Co-Pilot */}
+              <RoleAssignmentSlot
+                slotTitle="First Officer / Co-Pilot (COPILOT)"
+                role="COPILOT"
+                flight={flight}
+                crewList={crew}
+                activeAssignments={activeAssignments}
+                onAssigned={() => {
+                  reload()
+                  setNotification({ type: 'success', message: 'First Officer / Co-Pilot successfully assigned.' })
+                }}
+              />
 
-          {/* Slots: Cabin Crew (Dynamic based on minCabinCrew) */}
-          {Array.from({ length: minCabinCrew }).map((_, index) => (
-            <RoleAssignmentSlot
-              key={`cabin-${index}`}
-              slotTitle={`Cabin Crew Position ${index + 1} of ${minCabinCrew} (CABIN_CREW)`}
-              role="CABIN_CREW"
-              slotIndex={index}
-              flight={flight}
-              crewList={crew}
-              activeAssignments={activeAssignments}
-              onAssigned={() => {
-                reload()
-                setNotification({
-                  type: 'success',
-                  message: `Cabin Crew Position ${index + 1} successfully assigned.`,
-                })
-              }}
-            />
-          ))}
-        </div>
+              {/* Slots: Cabin Crew (Dynamic based on minCabinCrew) */}
+              {Array.from({ length: minCabinCrew }).map((_, index) => (
+                <RoleAssignmentSlot
+                  key={`cabin-${index}`}
+                  slotTitle={`Cabin Crew Position ${index + 1} of ${minCabinCrew} (CABIN_CREW)`}
+                  role="CABIN_CREW"
+                  slotIndex={index}
+                  flight={flight}
+                  crewList={crew}
+                  activeAssignments={activeAssignments}
+                  onAssigned={() => {
+                    reload()
+                    setNotification({
+                      type: 'success',
+                      message: `Cabin Crew Position ${index + 1} successfully assigned.`,
+                    })
+                  }}
+                />
+              ))}
+            </div>
+          </>
+        )}
       </Panel>
 
       {/* Assignment History Audit Log (Feature F) */}
@@ -679,11 +713,13 @@ function RoleAssignmentSlot({
                 </p>
               )}
               {preview.decision.dutyLoad && (
-                <p className="text-muted text-[11px]">
-                  Duty Load: 24h {preview.decision.dutyLoad.maximumRolling24Hours} · 7d{' '}
-                  {preview.decision.dutyLoad.maximumRolling7Days}
+                <p className="text-emerald-900/80 text-[11px]">
+                  Duty Load: 24h {formatDuration(preview.decision.dutyLoad.maximumRolling24Hours)} · 7d{' '}
+                  {formatDuration(preview.decision.dutyLoad.maximumRolling7Days)} · UTC day{' '}
+                  {formatDuration(preview.decision.dutyLoad.maximumUtcDay)}
                 </p>
               )}
+              <p className="text-[11px] text-emerald-800/80">{preview.decision.policyNotice}</p>
             </div>
           ) : (
             <div
@@ -701,6 +737,7 @@ function RoleAssignmentSlot({
                   </li>
                 ))}
               </ul>
+              <p className="text-[11px] text-amber-800/80">{preview.decision.policyNotice}</p>
             </div>
           )}
         </div>

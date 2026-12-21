@@ -135,5 +135,49 @@ describe('Guided flight crew assignment workflow', () => {
 
     const assignButton = screen.getByRole('button', { name: 'Assign Co-pilot' })
     expect(assignButton).toBeDisabled()
+    expect(screen.getByText(eligible.policyNotice)).toBeInTheDocument()
+  })
+
+  it('displays policyNotice and readable maximumUtcDay on eligible preview', async () => {
+    renderPage(1)
+    expect(await screen.findByText('Guided flight crew assignment')).toBeInTheDocument()
+
+    api.post.mockResolvedValueOnce({
+      data: {
+        ...eligible,
+        dutyLoad: {
+          maximumRolling24Hours: 'PT3H30M',
+          maximumRolling7Days: 'PT10H',
+          maximumUtcDay: 'PT3H30M',
+        },
+      },
+    } as never)
+
+    const copilotSelect = screen.getByLabelText(/Select candidate for First Officer \/ Co-Pilot/)
+    await userEvent.selectOptions(copilotSelect, '2')
+
+    const panel = await screen.findByTestId('eligibility-eligible')
+    expect(panel).toHaveTextContent(eligible.policyNotice)
+    expect(panel).toHaveTextContent(/24h 3h 30m/i)
+    expect(panel).toHaveTextContent(/7d 10h/i)
+    expect(panel).toHaveTextContent(/UTC day 3h 30m/i)
+  })
+
+  it('shows read-only notice and hides assignment/cancel controls on COMPLETED flights', async () => {
+    const origGet = api.get.getMockImplementation()!
+    api.get.mockImplementation(async (url, ...rest) => {
+      const res = (await origGet(url, ...rest)) as { data: Record<string, unknown> }
+      if (url === '/flights/1') {
+        return { ...res, data: { ...res.data, status: 'COMPLETED' } }
+      }
+      return res
+    })
+
+    renderPage(1)
+    expect(await screen.findByTestId('terminal-flight-notice')).toBeInTheDocument()
+    expect(screen.getByText(/is completed \(read-only\)/i)).toBeInTheDocument()
+    expect(screen.queryByLabelText(/Select candidate for/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cancel assignment' })).not.toBeInTheDocument()
+    expect(screen.getByText(/Flight completed \(read-only\)/i)).toBeInTheDocument()
   })
 })

@@ -359,4 +359,59 @@ class FlightCrewAssignmentWorkflowTest {
         // Verifying assignment is still active
         assertEquals(AssignmentStatus.ACTIVE, duties.get(pilot.id()).status());
     }
+
+    @Test
+    @DisplayName("17. Pre-departure boundary: reject new assignments at or before Clock.instant(), allow after")
+    void test17_preDepartureAssignmentBoundary() {
+        // FixedClockConfiguration instant is 2026-11-18T12:00:00Z.
+        FlightView before = createEmptyFlight("WF-PAST", "VT-AR101", "2026-11-18T11:59:59Z", "2026-11-18T13:30:00Z");
+        FlightView exact = createEmptyFlight("WF-NOW", "VT-AR102", "2026-11-18T12:00:00Z", "2026-11-18T13:30:00Z");
+        FlightView after = createEmptyFlight("WF-NEXT", "VT-BR201", "2026-11-18T12:00:01Z", "2026-11-18T13:30:00Z");
+
+        AssignmentRequest pastReq = new AssignmentRequest(member("DEMO-P-001"), before.id(), CrewRole.PILOT);
+        EligibilityDecision pastDecision = eligibility.check(pastReq);
+        assertFalse(pastDecision.eligible());
+        assertTrue(codes(pastDecision).contains(FLIGHT_NOT_SCHEDULED));
+        assertThrows(AssignmentRejectedException.class, () -> duties.assign(pastReq));
+        assertTrue(duties.historyForFlight(before.id()).isEmpty());
+
+        AssignmentRequest nowReq = new AssignmentRequest(member("DEMO-P-001"), exact.id(), CrewRole.PILOT);
+        EligibilityDecision nowDecision = eligibility.check(nowReq);
+        assertFalse(nowDecision.eligible());
+        assertTrue(codes(nowDecision).contains(FLIGHT_NOT_SCHEDULED));
+        assertThrows(AssignmentRejectedException.class, () -> duties.assign(nowReq));
+        assertTrue(duties.historyForFlight(exact.id()).isEmpty());
+
+        // B737 pilot DEMO-P-003 is qualified for VT-BR201.
+        AssignmentRequest nextReq = new AssignmentRequest(member("DEMO-P-003"), after.id(), CrewRole.PILOT);
+        EligibilityDecision nextDecision = eligibility.check(nextReq);
+        assertTrue(nextDecision.eligible());
+        AssignmentView created = duties.assign(nextReq);
+        assertEquals(AssignmentStatus.ACTIVE, created.status());
+    }
+
+    @Test
+    @DisplayName("18. Completed flight cancellation guard: reject cancelling assignment on COMPLETED flight with no side effects")
+    void test18_rejectCancellingAssignmentOnCompletedFlight() {
+        FlightView flight = createEmptyFlight("WF-DONE", "VT-AR101", "2026-11-18T08:00:00Z", "2026-11-18T10:00:00Z");
+        // Seed an active assignment directly to model a historical flight that was staffed before departure.
+        com.aeroroster.persistence.entity.DutyAssignment existing = new com.aeroroster.persistence.entity.DutyAssignment();
+        existing.setCrew(crew.findByLicenseNo("DEMO-P-001").orElseThrow());
+        existing.setFlight(entityManager.getReference(com.aeroroster.persistence.entity.Flight.class, flight.id()));
+        existing.setAssignedRole(CrewRole.PILOT);
+        existing.setDutyStartTime(Instant.parse("2026-11-18T07:00:00Z"));
+        existing.setDutyEndTime(Instant.parse("2026-11-18T10:30:00Z"));
+        existing = assignments.saveAndFlush(existing);
+        long initialVersion = existing.getVersion();
+        Long assignmentId = existing.getId();
+
+        flightService.changeStatus(flight.id(), FlightStatus.COMPLETED, new ExpectedVersion(flight.id(), flight.version()));
+
+        assertThrows(com.aeroroster.service.exception.BusinessConflictException.class,
+                () -> duties.cancel(assignmentId, new ExpectedVersion(assignmentId, initialVersion)));
+
+        AssignmentView afterAttempt = duties.get(assignmentId);
+        assertEquals(AssignmentStatus.ACTIVE, afterAttempt.status());
+        assertEquals(initialVersion, afterAttempt.version());
+    }
 }
