@@ -1,0 +1,112 @@
+name: AeroRoster CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: OpenAPI 1.1.0 Contract Checksum
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify LF-normalized OpenAPI 1.1.0 SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(awk '{print $1}' docs/API_V1_BASELINE.sha256 | tr -d '\r')"
+          actual="$(tr -d '\r' < src/main/resources/static/api/v1/openapi.json | sha256sum | awk '{print $1}')"
+          echo "Expected: $expected"
+          echo "Actual:   $actual"
+          test "$expected" = "$actual"
+
+  frontend:
+    name: Frontend (Vitest, ESLint, Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies (deterministic)
+        run: npm ci
+
+      - name: Run frontend tests (Vitest)
+        run: npm test
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Build production bundle (TypeScript + Vite)
+        run: npm run build
+
+  backend:
+    name: Backend (JUnit + PostgreSQL 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: aeroroster_test
+          POSTGRES_USER: aeroroster_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aeroroster_ci -d aeroroster_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DB_URL: jdbc:postgresql://127.0.0.1:5432/aeroroster_test
+      TEST_DB_USER: aeroroster_ci
+      TEST_DB_PASSWORD: ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run backend tests (unit, contract, PostgreSQL integration)
+        # Skip exec-maven-plugin npm ci/build here because the frontend job validates the SPA deterministically.
+        run: mvn -B -ntp test -Dexec.skip=true
+
+      - name: Upload Surefire reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
