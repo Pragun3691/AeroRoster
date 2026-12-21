@@ -44,6 +44,13 @@ import time
 
 import uuid
 
+from datetime import datetime, timedelta, timezone
+
+RUN_DAY = datetime.now(timezone.utc).date() + timedelta(days=30)
+FLIGHT_DEP = datetime(RUN_DAY.year, RUN_DAY.month, RUN_DAY.day, 6, 0, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+FLIGHT_ARR = datetime(RUN_DAY.year, RUN_DAY.month, RUN_DAY.day, 8, 0, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+QUAL_EXPIRY = (RUN_DAY + timedelta(days=365)).isoformat()
+
 import traceback
 
 from pathlib import Path
@@ -156,6 +163,10 @@ def cleanup():
 
     """Clean up only records created by this browser test run in reverse dependency order."""
 
+    assert run_prefix and len(run_prefix) >= 6, "Refusing cleanup without a unique run_prefix"
+
+    assert fl_num and len(fl_num) >= 4, "Refusing cleanup without a unique flight number"
+
     print("\n--- Cleaning up browser test fixtures ---")
 
     cleanup_sql = f"""
@@ -170,7 +181,7 @@ def cleanup():
 
         DELETE FROM flight WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%';
 
-        DELETE FROM flight_audit WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%' OR id > 5;
+        DELETE FROM flight_audit WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%';
 
         DELETE FROM aircraft WHERE registration = '{ac_reg}' OR registration LIKE '{run_prefix}%';
 
@@ -526,9 +537,9 @@ def run_browser_e2e():
 
 
 
-        driver.find_element(By.XPATH, "//input[@aria-label='Departure time (UTC)']").send_keys("2027-02-01T06:00:00")
+        driver.find_element(By.XPATH, "//input[@aria-label='Departure time (UTC)']").send_keys(FLIGHT_DEP)
 
-        driver.find_element(By.XPATH, "//input[@aria-label='Arrival time (UTC)']").send_keys("2027-02-01T08:00:00")
+        driver.find_element(By.XPATH, "//input[@aria-label='Arrival time (UTC)']").send_keys(FLIGHT_ARR)
 
 
 
@@ -612,13 +623,13 @@ def run_browser_e2e():
 
             var nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
 
-            nativeInputValueSetter.call(el, '2028-12-31');
+            nativeInputValueSetter.call(el, arguments[1]);
 
             el.dispatchEvent(new Event('input', { bubbles: true }));
 
             el.dispatchEvent(new Event('change', { bubbles: true }));
 
-        """, date_input)
+        """, date_input, QUAL_EXPIRY)
 
 
 
@@ -646,7 +657,7 @@ def run_browser_e2e():
 
         check(crew_name in driver.page_source, "Granted qualification appears in qualifications register")
 
-        check("2028-12-31" in driver.page_source, "Expiry date rendered in register")
+        check(QUAL_EXPIRY in driver.page_source, "Expiry date rendered in register")
 
 
 

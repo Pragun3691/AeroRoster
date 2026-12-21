@@ -9,11 +9,22 @@ import os
 import re
 import subprocess
 import uuid
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BASE = "http://127.0.0.1:18081"
 checked = 0
+RUN_DAY = datetime.now(timezone.utc).date() + timedelta(days=30)
+
+
+def utc_at(day_offset, hour, minute=0):
+    return (datetime(RUN_DAY.year, RUN_DAY.month, RUN_DAY.day, hour, minute, tzinfo=timezone.utc)
+            + timedelta(days=day_offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def date_at(day_offset):
+    return (RUN_DAY + timedelta(days=day_offset)).isoformat()
 
 
 def sql(statement):
@@ -93,16 +104,16 @@ def main():
         stale = request("PUT", crew_path, {**crew_body, "name": "Stale administrator"}, 409, headers=token)
         assert stale["code"] == "STALE_VERSION"
         assert request("GET", crew_path)["name"] == "First administrator"
-        request("POST", f"/api/v1/crew/{crew}/qualifications", {"qualificationId": qualification, "validUntil": "2027-12-31"}, 201)
+        request("POST", f"/api/v1/crew/{crew}/qualifications", {"qualificationId": qualification, "validUntil": date_at(365)}, 201)
         plane = request("POST", "/api/v1/aircraft", {"registration": tag, "aircraftTypeId": aircraft_type}, 201)["id"]
         details = {"flightNumber": tag, "aircraftId": plane, "sourceAirportId": source,
-                   "destinationAirportId": destination, "departureTime": "2026-12-30T05:00:00Z", "arrivalTime": "2026-12-30T07:00:00Z"}
+                   "destinationAirportId": destination, "departureTime": utc_at(0, 5), "arrivalTime": utc_at(0, 7)}
         flight = request("POST", "/api/v1/flights", details, 201)["id"]
         assignment = {"crewId": crew, "flightId": flight, "assignedRole": "PILOT"}
         assert request("POST", "/api/v1/assignments/eligibility", assignment)["eligible"]
         original = request("POST", "/api/v1/assignments", assignment, 201)
-        assert original["dutyStartTime"] == "2026-12-30T04:00:00Z"
-        assert original["dutyEndTime"] == "2026-12-30T07:30:00Z"
+        assert original["dutyStartTime"] == utc_at(0, 4)
+        assert original["dutyEndTime"] == utc_at(0, 7, 30)
         request("POST", "/api/v1/assignments", assignment, 409)
         request("PUT", f"/api/v1/flights/{flight}", {**details, "flightNumber": tag + "X"}, 409)
         coverage = request("GET", f"/api/v1/flights/{flight}/coverage")

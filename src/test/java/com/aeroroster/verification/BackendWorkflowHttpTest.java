@@ -183,7 +183,14 @@ class BackendWorkflowHttpTest {
     @Test
     void completedAndCancelledFlightTransitionsHaveTransactionalAuditEvidence() throws Exception {
         long past = flight(0, "2026-11-17T05:00:00Z", "2026-11-17T07:00:00Z");
-        staff(past);
+        // Seed historical assignments directly since new API assignments are rejected at/after departure.
+        for (String role : List.of("PILOT", "COPILOT", "CABIN_CREW", "CABIN_CREW")) {
+            long member = crew(role, true);
+            jdbc.update("""
+                    insert into duty_assignment(crew_id, flight_id, assigned_role, duty_start_time, duty_end_time, status)
+                    values (?, ?, ?, '2026-11-17T04:00:00Z'::timestamptz, '2026-11-17T07:30:00Z'::timestamptz, 'ACTIVE')
+                    """, member, past, role);
+        }
         assertEquals("COMPLETED", call("PATCH", "/flights/" + past + "/status", Map.of("status", "COMPLETED"), 200).get("status").asString());
         call("PATCH", "/flights/" + past + "/status", Map.of("status", "SCHEDULED"), 409);
         call("PUT", "/flights/" + past + "/cancellation", Map.of(), 409);
@@ -197,6 +204,28 @@ class BackendWorkflowHttpTest {
                     "select action from flight_audit where flight_id=? order by id", String.class, flight));
         }
         assertEquals(4, call("GET", "/flights/" + past + "/assignments?activeOnly=false", null, 200).get("totalElements").asInt());
+    }
+
+    @Test
+    void cancellingAssignmentOnCompletedFlightReturnsConflictWithoutSideEffects() throws Exception {
+        long past = flight(0, "2026-11-17T08:00:00Z", "2026-11-17T10:00:00Z");
+        long pilot = crew("PILOT", true);
+        jdbc.update("""
+                insert into duty_assignment(crew_id, flight_id, assigned_role, duty_start_time, duty_end_time, status)
+                values (?, ?, 'PILOT', '2026-11-17T07:00:00Z'::timestamptz, '2026-11-17T10:30:00Z'::timestamptz, 'ACTIVE')
+                """, pilot, past);
+        long assignmentId = jdbc.queryForObject(
+                "select id from duty_assignment where crew_id=? and flight_id=?", Long.class, pilot, past);
+        long initialVersion = call("GET", "/assignments/" + assignmentId, null, 200).get("version").asLong();
+
+        assertEquals("COMPLETED", call("PATCH", "/flights/" + past + "/status", Map.of("status", "COMPLETED"), 200).get("status").asString());
+
+        JsonNode error = call("PUT", "/assignments/" + assignmentId + "/cancellation", Map.of(), 409);
+        assertEquals("BUSINESS_CONFLICT", error.get("code").asString());
+
+        JsonNode after = call("GET", "/assignments/" + assignmentId, null, 200);
+        assertEquals("ACTIVE", after.get("status").asString());
+        assertEquals(initialVersion, after.get("version").asLong());
     }
 
     private void staff(long flight) throws Exception {

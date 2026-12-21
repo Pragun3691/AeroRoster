@@ -105,9 +105,12 @@ public class DutyAssignmentService {
         return transactions.write(() -> {
             AssignmentIdentity identity = identity(id);
             locks.crew(identity.crewId());
-            lockFlightAndAircraft(identity.flightId());
+            Flight flight = lockFlightAndAircraft(identity.flightId());
             DutyAssignment assignment = locks.assignment(id);
             ExpectedVersion.check(expected, assignment.getId(), assignment.getVersion());
+            if (flight.getStatus() == FlightStatus.COMPLETED) {
+                throw new BusinessConflictException("Assignments on completed flights cannot be cancelled");
+            }
             assignment.setStatus(AssignmentStatus.CANCELLED);
             assignments.flush();
             return ServiceViews.assignment(assignment);

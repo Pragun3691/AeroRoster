@@ -59,7 +59,14 @@ class PersistenceIntegrationTest {
         assertEquals(5, flights.count());
         assertEquals(4, assignments.count());
         assertEquals(1, unavailability.count());
-        assertEquals(5, audits.count());
+        // Persistent test DBs may retain unrelated append-only audit rows from prior E2E activity.
+        // Exact empty-schema seed count (5) is enforced by FreshMigrationVerificationTest.
+        assertTrue(audits.count() >= 5, "Expected at least the 5 seeded flight_audit rows");
+        for (Flight flight : flights.findAll()) {
+            assertTrue(audits.findByFlightIdOrderByActionTimeAscIdAsc(flight.getId()).stream()
+                    .anyMatch(a -> "INSERT".equals(a.getAction()) && flight.getFlightNumber().equals(a.getFlightNumber())),
+                    "Missing INSERT audit row for seeded flight " + flight.getId());
+        }
         assertEquals(10, entityManager.getMetamodel().getEntities().size());
     }
 
@@ -177,6 +184,7 @@ class PersistenceIntegrationTest {
 
     @Test
     void identityEnumsUtcMicrosecondsAndDatabaseAuditRoundTrip() {
+        long auditsBefore = audits.count();
         Flight flight = new Flight();
         flight.setFlightNumber("TEST-UTC");
         flight.setSourceAirport(airports.findByIataCode("DEL").orElseThrow());
@@ -208,7 +216,38 @@ class PersistenceIntegrationTest {
         assertTrue(history.stream().allMatch(a -> a.getActionTime() != null && a.getFlightId().equals(id)));
         assertEquals("TEST-UTC", history.getFirst().getFlightNumber());
         assertTrue(audits.findById(history.getFirst().getId()).isPresent());
-        assertEquals(9, audits.findAll(PageRequest.of(0, 20)).getTotalElements());
+        assertEquals(auditsBefore + 4, audits.count());
+    }
+
+    @Test
+    void auditRoundTripRemainsDeterministicWithUnrelatedHistoricalAuditRow() {
+        jdbc.update("""
+                insert into flight_audit (flight_id, flight_number, action)
+                values (?, ?, ?)
+                """, -999999L, "HIST-E2E", "DELETE");
+        long auditsBefore = audits.count();
+
+        Flight flight = new Flight();
+        flight.setFlightNumber("TEST-ISO");
+        flight.setSourceAirport(airports.findByIataCode("DEL").orElseThrow());
+        flight.setDestinationAirport(airports.findByIataCode("BOM").orElseThrow());
+        flight.setAircraft(aircraft.findByRegistration("VT-AR101").orElseThrow());
+        Instant departure = instant("2026-12-06T10:00:00Z");
+        flight.setDepartureTime(departure);
+        flight.setArrivalTime(departure.plusSeconds(5400));
+        flights.saveAndFlush(flight);
+        Long id = flight.getId();
+        flight.setStatus(FlightStatus.CANCELLED);
+        flights.flush();
+        flights.delete(flight);
+        flights.flush();
+
+        List<FlightAudit> history = audits.findByFlightIdOrderByActionTimeAscIdAsc(id);
+        assertEquals(List.of("INSERT", "UPDATE", "DELETE"),
+                history.stream().map(FlightAudit::getAction).toList());
+        assertEquals(auditsBefore + 3, audits.count());
+        // Unrelated historical audit row must remain untouched.
+        assertEquals(1, audits.findByFlightIdOrderByActionTimeAscIdAsc(-999999L).size());
     }
 
     @Test

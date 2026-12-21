@@ -94,7 +94,7 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
           <div className="mt-2 text-[11px] leading-4 text-slate-400">
             <div className="flex items-center gap-1 font-medium text-slate-300">
               <ShieldCheck size={13} className="text-teal" />
-              <span>DGCA CAR Compliant</span>
+              <span>Illustrative Academic Policy</span>
             </div>
             <p className="mt-1">Local development workspace<br />Same-origin local API workspace.</p>
           </div>

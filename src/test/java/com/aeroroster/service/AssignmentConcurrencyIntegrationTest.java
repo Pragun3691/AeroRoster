@@ -297,6 +297,61 @@ class AssignmentConcurrencyIntegrationTest {
         assertEquals(FlightStatus.SCHEDULED, after.status());
     }
 
+    @Test
+    void simultaneousReassignmentsCannotCreateDuplicateActiveAssignments() throws Exception {
+        AssignmentView original = duties.assign(request(0, 0));
+        AssignmentView cancelled = duties.cancel(original.id(), new ExpectedVersion(original.id(), original.version()));
+        ExpectedVersion cancelledToken = new ExpectedVersion(cancelled.id(), cancelled.version());
+        List<Attempt> results = race(
+                () -> {
+                    try {
+                        duties.reassign(cancelled.id(), cancelledToken);
+                        return new Attempt(true, List.of());
+                    } catch (AssignmentRejectedException exception) {
+                        return new Attempt(false, exception.getDecision().reasons().stream().map(SchedulingReason::code).toList());
+                    }
+                },
+                () -> {
+                    try {
+                        duties.reassign(cancelled.id(), cancelledToken);
+                        return new Attempt(true, List.of());
+                    } catch (AssignmentRejectedException exception) {
+                        return new Attempt(false, exception.getDecision().reasons().stream().map(SchedulingReason::code).toList());
+                    }
+                },
+                () -> crew.findForUpdate(crewIds.getFirst()).orElseThrow(), "crew");
+        assertOneWinner(results);
+        List<SchedulingReasonCode> loserReasons = results.stream()
+                .filter(value -> !value.accepted()).findFirst().orElseThrow().reasons();
+        assertTrue(loserReasons.contains(DUPLICATE_ACTIVE_ASSIGNMENT) || loserReasons.contains(FLIGHT_ROLE_FILLED));
+        assertEquals(1, activeCount());
+        assertEquals(2, duties.historyForFlight(flightIds.getFirst()).size());
+    }
+
+    @Test
+    void simultaneousCancelAndCompetingAssignNeverOverfillPilotSlot() throws Exception {
+        AssignmentView original = duties.assign(request(0, 0));
+        ExpectedVersion activeToken = new ExpectedVersion(original.id(), original.version());
+        List<Attempt> results = race(
+                () -> {
+                    duties.cancel(original.id(), activeToken);
+                    return new Attempt(true, List.of());
+                },
+                () -> assign(1, 0),
+                () -> flights.findForUpdate(flightIds.getFirst()).orElseThrow(), "flight");
+        assertTrue(results.getFirst().accepted(), "Cancel with current token must succeed");
+        long activePilots = duties.forFlight(flightIds.getFirst()).stream()
+                .filter(a -> a.assignedRole() == CrewRole.PILOT).count();
+        assertTrue(activePilots <= 1, "Flight must never have more than 1 active PILOT");
+        if (results.get(1).accepted()) {
+            assertEquals(1, activePilots);
+            assertEquals(crewIds.get(1), duties.forFlight(flightIds.getFirst()).getFirst().crewId());
+        } else {
+            assertTrue(results.get(1).reasons().contains(FLIGHT_ROLE_FILLED));
+            assertEquals(0, activePilots);
+        }
+    }
+
     private AssignmentRequest request(int crewIndex, int flightIndex) {
         return new AssignmentRequest(crewIds.get(crewIndex), flightIds.get(flightIndex), CrewRole.PILOT);
     }
