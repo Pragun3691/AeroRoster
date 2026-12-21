@@ -275,7 +275,7 @@ def cleanup():
 
         sql(f"DELETE FROM flight WHERE id IN ({fl_str});")
 
-        sql(f"DELETE FROM flight_audit WHERE flight_id IN ({fl_str}) OR id > 5;")
+        sql(f"DELETE FROM flight_audit WHERE flight_id IN ({fl_str});")
 
 
 

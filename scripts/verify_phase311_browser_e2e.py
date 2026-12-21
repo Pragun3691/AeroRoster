@@ -163,6 +163,10 @@ def cleanup():
 
     """Clean up only records created by this browser test run in reverse dependency order."""
 
+    assert run_prefix and len(run_prefix) >= 6, "Refusing cleanup without a unique run_prefix"
+
+    assert fl_num and len(fl_num) >= 4, "Refusing cleanup without a unique flight number"
+
     print("\n--- Cleaning up browser test fixtures ---")
 
     cleanup_sql = f"""
@@ -177,7 +181,7 @@ def cleanup():
 
         DELETE FROM flight WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%';
 
-        DELETE FROM flight_audit WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%' OR id > 5;
+        DELETE FROM flight_audit WHERE flight_number = '{fl_num}' OR flight_number LIKE '{run_prefix}%';
 
         DELETE FROM aircraft WHERE registration = '{ac_reg}' OR registration LIKE '{run_prefix}%';
 
