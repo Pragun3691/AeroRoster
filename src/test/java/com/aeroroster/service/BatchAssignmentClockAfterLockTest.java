@@ -97,6 +97,12 @@ class BatchAssignmentClockAfterLockTest {
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try (Connection holder = dataSource.getConnection()) {
             holder.setAutoCommit(false);
+            int holderPid;
+            try (PreparedStatement pidStmt = holder.prepareStatement("select pg_backend_pid()");
+                 ResultSet pidRs = pidStmt.executeQuery()) {
+                assertTrue(pidRs.next());
+                holderPid = pidRs.getInt(1);
+            }
             try (PreparedStatement lockFlight = holder.prepareStatement("select id from flight where id = ? for update")) {
                 lockFlight.setLong(1, flight.id());
                 try (ResultSet rs = lockFlight.executeQuery()) {
@@ -115,24 +121,24 @@ class BatchAssignmentClockAfterLockTest {
                 }
             });
 
-            // Wait deterministically until assignBatch is blocked on the PostgreSQL flight row lock.
-            boolean sawLockWait = false;
+            // Wait deterministically until assignBatch is blocked specifically by holderPid.
+            boolean sawExactBlocker = false;
             long deadline = System.currentTimeMillis() + 10_000L;
             while (System.currentTimeMillis() < deadline) {
                 Integer waiting = jdbc.queryForObject("""
                         select count(*) from pg_stat_activity
                         where datname = current_database()
+                          and ? = any(pg_blocking_pids(pid))
                           and wait_event_type = 'Lock'
                           and state = 'active'
-                          and pid <> pg_backend_pid()
-                        """, Integer.class);
+                        """, Integer.class, holderPid);
                 if (waiting != null && waiting > 0) {
-                    sawLockWait = true;
+                    sawExactBlocker = true;
                     break;
                 }
                 Thread.sleep(20);
             }
-            assertTrue(sawLockWait, "Expected assignBatch to block waiting on flight row lock");
+            assertTrue(sawExactBlocker, "Expected assignBatch to block specifically on holderPid=" + holderPid);
 
             // Advance the clock past departure BEFORE releasing the flight lock.
             MutableClockConfig.NOW.set(afterDeparture);

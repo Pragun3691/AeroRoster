@@ -2864,7 +2864,7 @@
             }
           },
           "409": {
-            "description": "STALE_VERSION, BATCH_ASSIGNMENT_REJECTED (atomic rollback with per-item details in fieldErrors), DUPLICATE_RESOURCE, or BUSINESS_CONFLICT",
+            "description": "STALE_VERSION, BATCH_ASSIGNMENT_REJECTED (atomic rollback with structured per-item details in ApiError.failures; fieldErrors retained for compatibility), DUPLICATE_RESOURCE, or BUSINESS_CONFLICT",
             "content": {
               "application/json": {
                 "schema": {

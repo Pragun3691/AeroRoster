@@ -355,6 +355,40 @@ class BatchAssignmentIntegrationTest {
             assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
                     Integer.class, f.flight().id()));
 
+            // Multiple rejected items preserve request order in structured failures array.
+            String multiFailPayload = "{\"assignments\":["
+                    + "{\"crewId\":" + f.pilot().id() + ",\"assignedRole\":\"COPILOT\"},"
+                    + "{\"crewId\":" + f.unqualCabin().id() + ",\"assignedRole\":\"CABIN_CREW\"}]}";
+            HttpResponse<String> multiRejected = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .header("X-Expected-Version", f.flight().id() + ":" + f.flight().version())
+                    .POST(HttpRequest.BodyPublishers.ofString(multiFailPayload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(409, multiRejected.statusCode());
+            JsonNode multiErr = json.readTree(multiRejected.body());
+            assertEquals("BATCH_ASSIGNMENT_REJECTED", multiErr.get("code").asString());
+            assertEquals(2, multiErr.get("failures").size());
+            assertEquals(0, multiErr.get("failures").get(0).get("index").asInt());
+            assertEquals(f.pilot().id().longValue(), multiErr.get("failures").get(0).get("crewId").asLong());
+            assertEquals(1, multiErr.get("failures").get(1).get("index").asInt());
+            assertEquals(f.unqualCabin().id().longValue(), multiErr.get("failures").get(1).get("crewId").asLong());
+            assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                    Integer.class, f.flight().id()));
+
+            // 21-item batch -> 400 VALIDATION_ERROR.
+            StringBuilder tooManyJson = new StringBuilder("{\"assignments\":[");
+            for (int i = 1; i <= 21; i++) {
+                if (i > 1) tooManyJson.append(',');
+                tooManyJson.append("{\"crewId\":").append(i).append(",\"assignedRole\":\"CABIN_CREW\"}");
+            }
+            tooManyJson.append("]}");
+            HttpResponse<String> oversized = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .header("X-Expected-Version", f.flight().id() + ":" + f.flight().version())
+                    .POST(HttpRequest.BodyPublishers.ofString(tooManyJson.toString())).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, oversized.statusCode());
+            assertEquals("VALIDATION_ERROR", json.readTree(oversized.body()).get("code").asString());
+
             // Valid batch -> 201 Created
             String okPayload = "{\"assignments\":[{\"crewId\":" + f.pilot().id() + ",\"assignedRole\":\"PILOT\"},"
                     + "{\"crewId\":" + f.copilot().id() + ",\"assignedRole\":\"COPILOT\"}]}";

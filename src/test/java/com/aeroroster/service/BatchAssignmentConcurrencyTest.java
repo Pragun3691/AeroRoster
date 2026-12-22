@@ -281,27 +281,34 @@ class BatchAssignmentConcurrencyTest {
     @Test
     void batchVersusFlightScheduleUpdateRejectsStaleFlightVersionWhenUpdateWins() throws Exception {
         Fixture f = createFixture();
-        // Create a second flight with no active assignments so flightService.update can legally modify it.
-        String tag = UUID.randomUUID().toString().substring(0, 5);
-        Long del = airports.findByIataCode("DEL").orElseThrow().getId();
-        Long bom = airports.findByIataCode("BOM").orElseThrow().getId();
-        FlightView emptyFlight = flightService.create(new FlightRequest("BU-" + tag, del, bom, f.plane().id(),
-                Instant.parse("2026-12-29T08:00:00Z"), Instant.parse("2026-12-29T10:00:00Z")));
-        ExpectedVersion ev = new ExpectedVersion(emptyFlight.id(), emptyFlight.version());
+        FlightView emptyFlight = null;
+        try {
+            // Create a second flight with no active assignments so flightService.update can legally modify it.
+            String tag = UUID.randomUUID().toString().substring(0, 5);
+            Long del = airports.findByIataCode("DEL").orElseThrow().getId();
+            Long bom = airports.findByIataCode("BOM").orElseThrow().getId();
+            emptyFlight = flightService.create(new FlightRequest("BU-" + tag, del, bom, f.plane().id(),
+                    Instant.parse("2026-12-29T08:00:00Z"), Instant.parse("2026-12-29T10:00:00Z")));
+            ExpectedVersion ev = new ExpectedVersion(emptyFlight.id(), emptyFlight.version());
 
-        // Flight entity update increments flight.version, so a batch holding the old X-Expected-Version must reject.
-        flightService.update(emptyFlight.id(), new FlightRequest(emptyFlight.flightNumber(), del, bom, f.plane().id(),
-                Instant.parse("2026-12-29T09:00:00Z"), Instant.parse("2026-12-29T11:00:00Z")), ev);
-        assertThrows(com.aeroroster.service.exception.StaleVersionException.class,
-                () -> duties.assignBatch(emptyFlight.id(), new BatchAssignmentRequest(List.of(
-                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT))), ev));
-        assertEquals(0, jdbc.queryForObject(
-                "select count(*) from duty_assignment where flight_id = ?", Integer.class, emptyFlight.id()));
-
-        jdbc.update("delete from flight where id = ?", emptyFlight.id());
-        jdbc.update("delete from flight_audit where flight_id = ? and flight_number = ?",
-                emptyFlight.id(), emptyFlight.flightNumber());
-        cleanup(f);
+            // Flight entity update increments flight.version, so a batch holding the old X-Expected-Version must reject.
+            flightService.update(emptyFlight.id(), new FlightRequest(emptyFlight.flightNumber(), del, bom, f.plane().id(),
+                    Instant.parse("2026-12-29T09:00:00Z"), Instant.parse("2026-12-29T11:00:00Z")), ev);
+            Long emptyFlightId = emptyFlight.id();
+            assertThrows(com.aeroroster.service.exception.StaleVersionException.class,
+                    () -> duties.assignBatch(emptyFlightId, new BatchAssignmentRequest(List.of(
+                            new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT))), ev));
+            assertEquals(0, jdbc.queryForObject(
+                    "select count(*) from duty_assignment where flight_id = ?", Integer.class, emptyFlightId));
+        } finally {
+            if (emptyFlight != null) {
+                jdbc.update("delete from duty_assignment where flight_id = ?", emptyFlight.id());
+                jdbc.update("delete from flight where id = ?", emptyFlight.id());
+                jdbc.update("delete from flight_audit where flight_id = ? and flight_number = ?",
+                        emptyFlight.id(), emptyFlight.flightNumber());
+            }
+            cleanup(f);
+        }
     }
 
     @Test
@@ -316,6 +323,12 @@ class BatchAssignmentConcurrencyTest {
         try (Connection holder = dataSource.getConnection();
              Connection probe = dataSource.getConnection()) {
             holder.setAutoCommit(false);
+            int holderPid;
+            try (PreparedStatement pidStmt = holder.prepareStatement("select pg_backend_pid()");
+                 ResultSet pidRs = pidStmt.executeQuery()) {
+                assertTrue(pidRs.next());
+                holderPid = pidRs.getInt(1);
+            }
             try (PreparedStatement lockLower = holder.prepareStatement("select id from crew where id = ? for update")) {
                 lockLower.setLong(1, lowerCrewId);
                 try (ResultSet rs = lockLower.executeQuery()) {
@@ -330,24 +343,24 @@ class BatchAssignmentConcurrencyTest {
                             new BatchAssignmentItemRequest(higherCrewId, higherRole),
                             new BatchAssignmentItemRequest(lowerCrewId, lowerRole))), ev));
 
-            // Wait deterministically until a backend session is blocked on a PostgreSQL Lock wait.
-            boolean sawLockWait = false;
+            // Wait deterministically until a session is blocked specifically by holderPid.
+            boolean sawExactBlocker = false;
             long deadline = System.currentTimeMillis() + 10_000L;
             while (System.currentTimeMillis() < deadline) {
                 Integer waiting = jdbc.queryForObject("""
                         select count(*) from pg_stat_activity
                         where datname = current_database()
+                          and ? = any(pg_blocking_pids(pid))
                           and wait_event_type = 'Lock'
                           and state = 'active'
-                          and pid <> pg_backend_pid()
-                        """, Integer.class);
+                        """, Integer.class, holderPid);
                 if (waiting != null && waiting > 0) {
-                    sawLockWait = true;
+                    sawExactBlocker = true;
                     break;
                 }
                 Thread.sleep(20);
             }
-            assertTrue(sawLockWait, "Expected assignBatch to block waiting on lowerCrewId row lock");
+            assertTrue(sawExactBlocker, "Expected assignBatch to block specifically on holderPid=" + holderPid);
 
             // While assignBatch is blocked on lowerCrewId, higherCrewId MUST still be lockable with NOWAIT.
             probe.setAutoCommit(false);
