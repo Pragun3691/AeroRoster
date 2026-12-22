@@ -1,7 +1,7 @@
 import { AxiosError } from 'axios'
 import { vi } from 'vitest'
 import { apiClient } from '../api/client'
-import type { AircraftView, CrewView, FlightView, AssignmentView, CrewQualificationView, UnavailabilityView, EligibilityDecision } from '../types/api'
+import type { AircraftView, BackendCrewRole, CandidateRecommendationsView, CrewView, FlightView, AssignmentView, CrewQualificationView, UnavailabilityView, EligibilityDecision } from '../types/api'
 export const crew: CrewView[] = [{ id: 1, name: 'Aarav Mehta', role: 'PILOT', licenseNo: 'ATPL-4821', experienceYears: 8, contactNo: '9000000000', active: true, version: 3 }, { id: 2, name: 'Nisha Rao', role: 'COPILOT', licenseNo: 'CPL-9184', experienceYears: 4, contactNo: '9000000001', active: false, version: 0 }]
 export const aircraft: AircraftView[] = [{ id: 1, registration: 'VT-LIVE', aircraftTypeId: 1, model: 'A320', active: true, version: 4 }]
 export const flights: FlightView[] = [{ id: 1, flightNumber: 'AR101', sourceAirportId: 1, sourceIataCode: 'DEL', destinationAirportId: 2, destinationIataCode: 'BOM', aircraftId: 1, aircraftRegistration: 'VT-LIVE', aircraftTypeId: 1, departureTime: '2026-11-19T08:12:13.123456Z', arrivalTime: '2026-11-19T10:20:00Z', status: 'SCHEDULED', version: 5 }]
@@ -11,10 +11,11 @@ export const periods: UnavailabilityView[] = [{ id: 1, crewId: 1, startTime: '20
 export const policy = { preflightBuffer: 'PT1H', postflightBuffer: 'PT30M', minimumRest: 'PT10H', maximumRolling24Hours: 'PT10H', maximumRolling7Days: 'PT40H', maximumUtcDay: 'PT14H' }
 export const eligible: EligibilityDecision = { eligible: true, dutyWindow: null, dutyLoad: null, policy, reasons: [], policyNotice: 'Illustrative academic settings, not legal compliance.' }
 export const coverage = { flightId: 1, flightStatus: 'SCHEDULED', roles: [{ role: 'PILOT', required: 1, active: 1, missing: 0 }], minimumStaffingSatisfied: false, reasons: [{ code: 'MISSING_COPILOT', explanation: 'Need copilot' }], policyNotice: eligible.policyNotice }
+export const emptyCandidates = (flightId: number, role: BackendCrewRole): CandidateRecommendationsView => ({ flightId, role, flightStatus: 'SCHEDULED', evaluatedAt: '2026-11-18T12:00:00Z', policy, policyNotice: eligible.policyNotice, eligibleCount: 0, ineligibleCount: 0, eligibleCandidates: [], ineligibleCandidates: [] })
 export const page = <T,>(items: T[]) => ({ items, page: 0, size: 200, totalElements: items.length, totalPages: items.length ? 1 : 0, first: true, last: true })
 export const failure = (status: number, code: string) => new AxiosError('failure', undefined, undefined, undefined, { status, statusText: '', headers: {}, config: { headers: {} } as never, data: { code, message: 'Backend message', fieldErrors: [{ field: 'name', message: 'Invalid field' }], eligibility: null } })
 export function mockApi() {
-  const get = vi.spyOn(apiClient, 'get').mockImplementation((async (url: string) => {
+  const get = vi.spyOn(apiClient, 'get').mockImplementation((async (url: string, config?: { params?: { role?: BackendCrewRole } }) => {
     let data: unknown
     if (url === '/crew') data = page(crew)
     else if (url === '/aircraft') data = page(aircraft)
@@ -24,6 +25,10 @@ export function mockApi() {
     else if (url === '/flights/1') data = flights[0]
     else if (url === '/assignments/1') data = assignments[0]
     else if (url.endsWith('/coverage')) data = coverage
+    else if (url.endsWith('/candidates')) {
+      const flightId = Number(url.split('/')[2]) || 1
+      data = emptyCandidates(flightId, config?.params?.role ?? 'PILOT')
+    }
     else if (url.endsWith('/conflicts')) data = { conflicts: true }
     else if (url.endsWith('/assignments')) data = page(assignments)
     else if (url.endsWith('/flights')) data = page(flights)

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AeroRoster local development API",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Unauthenticated local development only. API host must be localhost, 127.0.0.1 or IPv6 loopback; Origin, when present, must match scheme, host and port. Duplicate JSON properties are rejected. Do not publicly deploy as a production-ready service. All scheduling limits are illustrative academic settings. Eligibility never reserves a slot. Phase 2.6 frozen baseline: mutable resources expose version; existing-record changes require X-Expected-Version: id:version from the original edit snapshot (428 missing, 409 STALE_VERSION changed)."
   },
   "servers": [
@@ -2711,6 +2711,77 @@
           }
         }
       }
+    },
+    "/flights/{flightId}/candidates": {
+      "get": {
+        "tags": [
+          "Flights"
+        ],
+        "summary": "List explainable ranked crew candidates for a flight and role",
+        "description": "Advisory, read-only candidate ranking evaluated at a single UTC instant (evaluatedAt). Does not reserve or assign crew; a subsequent POST /api/v1/assignments revalidates under locks and may return 409 due to concurrency or changed eligibility. Only active crew members matching the requested role are returned. existingDutyLoad excludes the proposed flight; projectedDutyLoad includes it (matching EligibilityDecision.dutyLoad). Eligible candidates are ordered by lowest existingDutyLoad.maximumRolling7Days, then maximumRolling24Hours, then maximumUtcDay, then crewId ascending. Ineligible active candidates are returned separately, ordered by fewest blocking reasons, then crewId ascending. Pre-departure rejection reuses FLIGHT_NOT_SCHEDULED. This GET endpoint returns 200/400/403/404 only.",
+        "parameters": [
+          {
+            "name": "flightId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CrewRole"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ranked eligible and ineligible crew candidates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CandidateRecommendationsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path or query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Host or origin rejected by local same-origin policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Flight not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3997,6 +4068,163 @@
           "totalPages",
           "first",
           "last"
+        ]
+      },
+      "CandidateCrewSummary": {
+        "type": "object",
+        "properties": {
+          "crewId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "licenseNo": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CrewRole"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "experienceYears": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "required": [
+          "crewId",
+          "name",
+          "licenseNo",
+          "role",
+          "active",
+          "experienceYears"
+        ]
+      },
+      "CrewCandidateRecommendation": {
+        "type": "object",
+        "properties": {
+          "crew": {
+            "$ref": "#/components/schemas/CandidateCrewSummary"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "dutyWindow": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DutyWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "existingDutyLoad": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DutyLoad"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projectedDutyLoad": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DutyLoad"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchedulingReason"
+            }
+          },
+          "explanation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "crew",
+          "eligible",
+          "rank",
+          "dutyWindow",
+          "existingDutyLoad",
+          "projectedDutyLoad",
+          "reasons",
+          "explanation"
+        ]
+      },
+      "CandidateRecommendationsView": {
+        "type": "object",
+        "properties": {
+          "flightId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CrewRole"
+          },
+          "flightStatus": {
+            "$ref": "#/components/schemas/FlightStatus"
+          },
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/SchedulingPolicy"
+          },
+          "policyNotice": {
+            "type": "string"
+          },
+          "eligibleCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "ineligibleCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "eligibleCandidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrewCandidateRecommendation"
+            }
+          },
+          "ineligibleCandidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrewCandidateRecommendation"
+            }
+          }
+        },
+        "required": [
+          "flightId",
+          "role",
+          "flightStatus",
+          "evaluatedAt",
+          "policy",
+          "policyNotice",
+          "eligibleCount",
+          "ineligibleCount",
+          "eligibleCandidates",
+          "ineligibleCandidates"
         ]
       }
     },

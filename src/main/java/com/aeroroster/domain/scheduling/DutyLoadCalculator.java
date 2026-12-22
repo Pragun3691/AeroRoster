@@ -21,8 +21,21 @@ public class DutyLoadCalculator {
                 maximumRolling(all, proposed, Duration.ofDays(7)), maximumUtcDay(all, proposed));
     }
 
+    /** Computes peak load over existing duties only, excluding the proposed duty. */
+    public DutyLoad assessExisting(DutyWindow proposed, List<DutyWindow> existing) {
+        if (existing.isEmpty()) {
+            return new DutyLoad(Duration.ZERO, Duration.ZERO, Duration.ZERO);
+        }
+        return new DutyLoad(maximumRolling(existing, proposed, Duration.ofHours(24)),
+                maximumRolling(existing, proposed, Duration.ofDays(7)), maximumUtcDay(existing, proposed));
+    }
+
     private Duration maximumRolling(List<DutyWindow> duties, DutyWindow proposed, Duration period) {
         Set<Instant> starts = new HashSet<>();
+        // Always include the compact search-domain endpoints [proposed.start - period, proposed.end].
+        // When proposed is excluded (assessExisting), duty breakpoints alone can omit boundary peaks.
+        starts.add(proposed.start().minus(period));
+        starts.add(proposed.end());
         for (DutyWindow duty : duties) {
             // Load is piecewise linear. Its slope changes only at these four boundaries.
             starts.add(duty.start());

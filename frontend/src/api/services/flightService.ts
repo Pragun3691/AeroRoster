@@ -1,6 +1,6 @@
 import { apiClient } from '../client'
 import { expectedVersionHeaders } from '../versioning'
-import type { AssignmentView, FlightCrewCoverage, FlightRequest, FlightStatus, FlightStatusRequest, FlightView, PageResponse, PaginationParams } from '../../types/api'
+import type { AssignmentView, BackendCrewRole, CandidateRecommendationsView, FlightCrewCoverage, FlightRequest, FlightStatus, FlightStatusRequest, FlightView, PageResponse, PaginationParams } from '../../types/api'
 export interface FlightSearchParams extends PaginationParams { flightNumber?: string; status?: FlightStatus; aircraftId?: number; departureFrom?: string; departureUntil?: string }
 export const flightService = {
   search: (params: FlightSearchParams) => apiClient.get<PageResponse<FlightView>>('/flights', { params }),
@@ -11,4 +11,5 @@ export const flightService = {
   cancel: (flight: FlightView) => apiClient.put<FlightView>(`/flights/${flight.id}/cancellation`, {}, { headers: expectedVersionHeaders(flight) }),
   assignments: (flightId: number, params: PaginationParams & { activeOnly?: boolean }) => apiClient.get<PageResponse<AssignmentView>>(`/flights/${flightId}/assignments`, { params }),
   coverage: (flightId: number) => apiClient.get<FlightCrewCoverage>(`/flights/${flightId}/coverage`),
+  candidates: (flightId: number, role: BackendCrewRole) => apiClient.get<CandidateRecommendationsView>(`/flights/${flightId}/candidates`, { params: { role } }),
 }

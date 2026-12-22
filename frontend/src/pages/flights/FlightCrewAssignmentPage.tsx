@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect } from 'react'
+import { useState, useMemo, useRef, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useRemote } from '../../api/useRemote'
 import { flightService } from '../../api/services/flightService'
@@ -17,6 +17,8 @@ import type {
   AssignmentRequest,
   AssignmentView,
   BackendCrewRole,
+  CandidateRecommendationsView,
+  CrewCandidateRecommendation,
   CrewView,
   EligibilityDecision,
   FlightView,
@@ -51,17 +53,25 @@ function formatDuration(iso: string): string {
   const hours = Number(match[1] ?? 0)
   const minutes = Number(match[2] ?? 0)
   const seconds = Number(match[3] ?? 0)
+  if (hours === 0 && minutes === 0 && seconds === 0) return '0m'
   const parts: string[] = []
   if (hours > 0) parts.push(`${hours}h`)
   if (minutes > 0) parts.push(`${minutes}m`)
-  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`)
+  if (seconds > 0) parts.push(`${seconds}s`)
   return parts.join(' ')
+}
+
+interface RoleRecommendationState {
+  data: CandidateRecommendationsView | null
+  loading: boolean
+  error: NormalizedApiError | null
 }
 
 export function FlightCrewAssignmentPage() {
   const { flightId } = useParams()
   const navigate = useNavigate()
   const id = Number(flightId)
+  const [refreshTick, setRefreshTick] = useState(0)
 
   const load = useMemo(
     () => async (): Promise<PageData> => {
@@ -89,6 +99,10 @@ export function FlightCrewAssignmentPage() {
   )
 
   const state = useRemote(load)
+  const handleReload = useCallback(() => {
+    setRefreshTick(t => t + 1)
+    state.reload()
+  }, [state])
 
   return (
     <div className="space-y-6">
@@ -105,7 +119,8 @@ export function FlightCrewAssignmentPage() {
       {state.data && (
         <AssignmentWorkflow
           data={state.data}
-          reload={state.reload}
+          refreshTick={refreshTick}
+          reload={handleReload}
           onSwitchFlight={nextId => navigate(`/flights/${nextId}/assign`)}
         />
       )}
@@ -115,10 +130,12 @@ export function FlightCrewAssignmentPage() {
 
 function AssignmentWorkflow({
   data,
+  refreshTick,
   reload,
   onSwitchFlight,
 }: {
   data: PageData
+  refreshTick: number
   reload: () => void
   onSwitchFlight: (id: number) => void
 }) {
@@ -146,6 +163,11 @@ function AssignmentWorkflow({
   const [cancelBusy, setCancelBusy] = useState<number | null>(null)
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [selectedBySlot, setSelectedBySlot] = useState<Record<string, number>>({})
+  const [recommendationsByRole, setRecommendationsByRole] = useState<
+    Partial<Record<BackendCrewRole, RoleRecommendationState>>
+  >({})
+  const recGeneration = useRef<Partial<Record<BackendCrewRole, number>>>({})
 
   useEffect(() => {
     setNowMs(Date.now())
@@ -159,9 +181,77 @@ function AssignmentWorkflow({
     return () => window.clearTimeout(timer)
   }, [flight.departureTime])
 
+  useEffect(() => {
+    setSelectedBySlot({})
+    setRecommendationsByRole({})
+    recGeneration.current = {
+      PILOT: (recGeneration.current.PILOT ?? 0) + 1,
+      COPILOT: (recGeneration.current.COPILOT ?? 0) + 1,
+      CABIN_CREW: (recGeneration.current.CABIN_CREW ?? 0) + 1,
+    }
+  }, [flight.id])
+
   const departureMs = Date.parse(flight.departureTime)
   const hasDeparted = Number.isFinite(departureMs) && departureMs <= nowMs
   const canAssign = flight.status === 'SCHEDULED' && !hasDeparted
+
+  // Deduplicate role requests: repeated CABIN_CREW slots share a single GET /candidates?role=CABIN_CREW call.
+  const vacantRolesKey = useMemo(() => {
+    if (!canAssign) return ''
+    const roles: BackendCrewRole[] = []
+    if (missingPilots > 0) roles.push('PILOT')
+    if (missingCopilots > 0) roles.push('COPILOT')
+    if (missingCabinCrew > 0) roles.push('CABIN_CREW')
+    return roles.join(',')
+  }, [canAssign, missingPilots, missingCopilots, missingCabinCrew])
+
+  const fetchRoleRecommendations = useCallback(
+    async (role: BackendCrewRole) => {
+      const ticket = (recGeneration.current[role] ?? 0) + 1
+      recGeneration.current[role] = ticket
+      setRecommendationsByRole(prev => ({
+        ...prev,
+        [role]: { data: prev[role]?.data ?? null, loading: true, error: null },
+      }))
+      try {
+        const res = await flightService.candidates(flight.id, role)
+        if (recGeneration.current[role] === ticket) {
+          setRecommendationsByRole(prev => ({
+            ...prev,
+            [role]: { data: res.data, loading: false, error: null },
+          }))
+        }
+      } catch (err) {
+        if (recGeneration.current[role] === ticket) {
+          setRecommendationsByRole(prev => ({
+            ...prev,
+            [role]: { data: null, loading: false, error: normalizeApiError(err) },
+          }))
+        }
+      }
+    },
+    [flight.id]
+  )
+
+  useEffect(() => {
+    if (!vacantRolesKey) return
+    const roles = vacantRolesKey.split(',') as BackendCrewRole[]
+    for (const role of roles) {
+      void fetchRoleRecommendations(role)
+    }
+  }, [vacantRolesKey, refreshTick, fetchRoleRecommendations])
+
+  const handleSlotSelectionChange = useCallback((slotKey: string, crewId: number) => {
+    setSelectedBySlot(prev => {
+      const next = { ...prev }
+      if (crewId > 0) {
+        next[slotKey] = crewId
+      } else {
+        delete next[slotKey]
+      }
+      return next
+    })
+  }, [])
 
   async function handleCancel(assignment: AssignmentView) {
     setCancelBusy(assignment.id)
@@ -393,7 +483,9 @@ function AssignmentWorkflow({
       <Panel title={`Currently assigned flight crew (${activeAssignments.length} active)`}>
         {activeAssignments.length === 0 ? (
           <div className="rounded-lg border border-dashed border-line p-6 text-center text-sm text-muted">
-            No crew members are currently assigned to this flight. Use the guided slots below to assign eligible crew.
+            {canAssign
+              ? 'No crew members are currently assigned to this flight. Use the guided slots below to assign eligible crew.'
+              : 'No crew members are currently assigned to this flight.'}
           </div>
         ) : (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -465,17 +557,31 @@ function AssignmentWorkflow({
         ) : (
           <>
             <p className="text-xs text-muted mb-4">
-              Select eligible candidates from role-specific dropdowns. Each assignment is submitted and validated individually in its own backend transaction (qualifications, duty windows, rest intervals, and availability).
+              Select eligible candidates from ranked recommendations or role-specific dropdowns. Recommendations are advisory read-only snapshots; each assignment is explicitly confirmed and validated individually in its own backend transaction.
             </p>
 
             <div className="space-y-6">
               {/* Slot: Pilot in Command */}
               <RoleAssignmentSlot
+                slotKey="PILOT-0"
                 slotTitle="Captain / Pilot in Command (PILOT)"
                 role="PILOT"
                 flight={flight}
                 crewList={crew}
                 activeAssignments={activeAssignments}
+                recommendations={recommendationsByRole.PILOT}
+                onRetryRecommendations={() => void fetchRoleRecommendations('PILOT')}
+                selectedCrewId={selectedBySlot['PILOT-0'] ?? 0}
+                blockedCrewIds={new Set(
+                  Object.entries(selectedBySlot)
+                    .filter(([key]) => key !== 'PILOT-0')
+                    .map(([, crewId]) => crewId)
+                )}
+                onSelectionChange={handleSlotSelectionChange}
+                onConflictRefresh={message => {
+                  reload()
+                  setNotification({ type: 'error', message })
+                }}
                 onAssigned={() => {
                   reload()
                   setNotification({ type: 'success', message: 'Captain / Pilot successfully assigned.' })
@@ -484,11 +590,25 @@ function AssignmentWorkflow({
 
               {/* Slot: First Officer / Co-Pilot */}
               <RoleAssignmentSlot
+                slotKey="COPILOT-0"
                 slotTitle="First Officer / Co-Pilot (COPILOT)"
                 role="COPILOT"
                 flight={flight}
                 crewList={crew}
                 activeAssignments={activeAssignments}
+                recommendations={recommendationsByRole.COPILOT}
+                onRetryRecommendations={() => void fetchRoleRecommendations('COPILOT')}
+                selectedCrewId={selectedBySlot['COPILOT-0'] ?? 0}
+                blockedCrewIds={new Set(
+                  Object.entries(selectedBySlot)
+                    .filter(([key]) => key !== 'COPILOT-0')
+                    .map(([, crewId]) => crewId)
+                )}
+                onSelectionChange={handleSlotSelectionChange}
+                onConflictRefresh={message => {
+                  reload()
+                  setNotification({ type: 'error', message })
+                }}
                 onAssigned={() => {
                   reload()
                   setNotification({ type: 'success', message: 'First Officer / Co-Pilot successfully assigned.' })
@@ -496,24 +616,41 @@ function AssignmentWorkflow({
               />
 
               {/* Slots: Cabin Crew (Dynamic based on minCabinCrew) */}
-              {Array.from({ length: minCabinCrew }).map((_, index) => (
-                <RoleAssignmentSlot
-                  key={`cabin-${index}`}
-                  slotTitle={`Cabin Crew Position ${index + 1} of ${minCabinCrew} (CABIN_CREW)`}
-                  role="CABIN_CREW"
-                  slotIndex={index}
-                  flight={flight}
-                  crewList={crew}
-                  activeAssignments={activeAssignments}
-                  onAssigned={() => {
-                    reload()
-                    setNotification({
-                      type: 'success',
-                      message: `Cabin Crew Position ${index + 1} successfully assigned.`,
-                    })
-                  }}
-                />
-              ))}
+              {Array.from({ length: minCabinCrew }).map((_, index) => {
+                const slotKey = `CABIN_CREW-${index}`
+                return (
+                  <RoleAssignmentSlot
+                    key={`cabin-${index}`}
+                    slotKey={slotKey}
+                    slotTitle={`Cabin Crew Position ${index + 1} of ${minCabinCrew} (CABIN_CREW)`}
+                    role="CABIN_CREW"
+                    slotIndex={index}
+                    flight={flight}
+                    crewList={crew}
+                    activeAssignments={activeAssignments}
+                    recommendations={recommendationsByRole.CABIN_CREW}
+                    onRetryRecommendations={() => void fetchRoleRecommendations('CABIN_CREW')}
+                    selectedCrewId={selectedBySlot[slotKey] ?? 0}
+                    blockedCrewIds={new Set(
+                      Object.entries(selectedBySlot)
+                        .filter(([key]) => key !== slotKey)
+                        .map(([, crewId]) => crewId)
+                    )}
+                    onSelectionChange={handleSlotSelectionChange}
+                    onConflictRefresh={message => {
+                      reload()
+                      setNotification({ type: 'error', message })
+                    }}
+                    onAssigned={() => {
+                      reload()
+                      setNotification({
+                        type: 'success',
+                        message: `Cabin Crew Position ${index + 1} successfully assigned.`,
+                      })
+                    }}
+                  />
+                )
+              })}
             </div>
           </>
         )}
@@ -554,20 +691,34 @@ function AssignmentWorkflow({
 }
 
 function RoleAssignmentSlot({
+  slotKey,
   slotTitle,
   role,
   slotIndex = 0,
   flight,
   crewList,
   activeAssignments,
+  recommendations,
+  onRetryRecommendations,
+  selectedCrewId,
+  blockedCrewIds,
+  onSelectionChange,
+  onConflictRefresh,
   onAssigned,
 }: {
+  slotKey: string
   slotTitle: string
   role: BackendCrewRole
   slotIndex?: number
   flight: FlightView
   crewList: CrewView[]
   activeAssignments: AssignmentView[]
+  recommendations?: RoleRecommendationState
+  onRetryRecommendations: () => void
+  selectedCrewId: number
+  blockedCrewIds: Set<number>
+  onSelectionChange: (slotKey: string, crewId: number) => void
+  onConflictRefresh: (message: string) => void
   onAssigned: () => void
 }) {
   const roleAssignments = activeAssignments.filter(a => a.assignedRole === role)
@@ -578,7 +729,6 @@ function RoleAssignmentSlot({
     .filter(c => c.role === role)
     .filter(c => !assignedCrewIds.has(c.id))
 
-  const [selectedCrewId, setSelectedCrewId] = useState<number>(0)
   const [preview, setPreview] = useState<{
     decision: EligibilityDecision
     request: AssignmentRequest
@@ -589,13 +739,24 @@ function RoleAssignmentSlot({
   const generation = useRef(0)
 
   useEffect(() => {
-    setSelectedCrewId(0)
+    onSelectionChange(slotKey, 0)
     setPreview(null)
     setError(null)
-  }, [currentAssigned?.id, flight.id])
+  }, [currentAssigned?.id, flight.id, slotKey, onSelectionChange])
 
   async function handleCandidateChange(crewId: number) {
-    setSelectedCrewId(crewId)
+    if (crewId > 0 && blockedCrewIds.has(crewId)) {
+      setError({
+        kind: 'validation',
+        status: null,
+        code: 'DUPLICATE_SELECTION',
+        message: 'This crew member is already selected in another open position on this page.',
+        fieldErrors: [],
+        eligibility: null,
+      })
+      return
+    }
+    onSelectionChange(slotKey, crewId)
     setPreview(null)
     setError(null)
     if (!crewId) return
@@ -630,11 +791,21 @@ function RoleAssignmentSlot({
     setError(null)
     try {
       await assignmentService.create(preview.request)
-      setSelectedCrewId(0)
+      onSelectionChange(slotKey, 0)
       setPreview(null)
       onAssigned()
     } catch (err) {
-      setError(normalizeApiError(err))
+      const norm = normalizeApiError(err)
+      setError(norm)
+      if (norm.kind === 'conflict' || norm.kind === 'stale-version') {
+        // Refresh coverage, assignments, and recommendations; never silently retry.
+        onSelectionChange(slotKey, 0)
+        setPreview(null)
+        onConflictRefresh(
+          norm.message ||
+            'Assignment could not be completed because scheduling state changed. Recommendations and coverage have been refreshed.'
+        )
+      }
     } finally {
       setSubmitting(false)
     }
@@ -662,15 +833,186 @@ function RoleAssignmentSlot({
     )
   }
 
-  // Vacant slot view with role-specific dropdown & live validation
+  const recData = recommendations?.data ?? null
+  const recLoading = recommendations?.loading ?? false
+  const recError = recommendations?.error ?? null
+
+  // Vacant slot view with ranked recommendations, role-specific dropdown & live validation
   return (
-    <div className="rounded-xl border border-line bg-white p-4 shadow-sm space-y-3">
+    <div
+      data-testid={`slot-${slotKey}`}
+      className="rounded-xl border border-line bg-white p-4 shadow-sm space-y-4"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-bold text-ink uppercase tracking-wider">{slotTitle}</span>
         <span className="text-xs font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
           Position Vacant
         </span>
       </div>
+
+      {/* Explainable Ranked Recommendations */}
+      <section
+        aria-label={`Ranked recommendations for ${slotTitle}`}
+        className="rounded-lg border border-line bg-sand/20 p-3 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-bold text-ink">
+              Ranked eligible recommendations ({roleLabels[role]})
+            </h4>
+            {recData && (
+              <p className="text-[11px] text-muted">
+                Advisory snapshot evaluated at {utcDisplay(recData.evaluatedAt)} · Not a reservation · Inactive crew are excluded
+              </p>
+            )}
+          </div>
+          {recError && (
+            <Button
+              type="button"
+              secondary
+              className="text-xs py-1 px-2.5"
+              onClick={onRetryRecommendations}
+            >
+              Retry recommendations
+            </Button>
+          )}
+        </div>
+
+        {recLoading && (
+          <p role="status" className="text-xs text-teal animate-pulse">
+            Loading ranked crew recommendations...
+          </p>
+        )}
+
+        {recError && (
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+            Could not load recommendations: {recError.message}
+          </div>
+        )}
+
+        {recData && !recLoading && !recError && (
+          <div className="space-y-2.5">
+            {recData.eligibleCandidates.length === 0 ? (
+              <p
+                data-testid={`empty-eligible-${slotKey}`}
+                className="rounded-lg border border-dashed border-line bg-white p-3 text-xs text-muted"
+              >
+                {recData.ineligibleCount === 0
+                  ? `No active ${roleLabels[role]} candidates exist in the roster (inactive crew are excluded from recommendations).`
+                  : `No eligible ${roleLabels[role]} candidates are currently available. Expand ineligible active candidates below to review blocking reasons.`}
+              </p>
+            ) : (
+              <ul className="space-y-2" data-testid={`ranked-list-${slotKey}`}>
+                {recData.eligibleCandidates.map((rec: CrewCandidateRecommendation) => {
+                  const isSelectedHere = selectedCrewId === rec.crew.crewId
+                  const isBlockedBySibling = blockedCrewIds.has(rec.crew.crewId)
+                  return (
+                    <li
+                      key={rec.crew.crewId}
+                      data-testid={`candidate-card-${slotKey}-${rec.crew.crewId}`}
+                      className={`rounded-lg border p-3 bg-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+                        isSelectedHere ? 'border-teal ring-1 ring-teal/40' : 'border-line'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-teal/10 text-teal border border-teal/20">
+                            Rank #{rec.rank ?? '—'}
+                          </span>
+                          <span className="text-sm font-semibold text-ink">{rec.crew.name}</span>
+                          <span className="text-xs text-muted">
+                            {rec.crew.licenseNo} · {rec.crew.experienceYears} yrs exp
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700">{rec.explanation}</p>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+                          {rec.existingDutyLoad && (
+                            <span>
+                              <strong className="text-ink">Existing duty load:</strong>{' '}
+                              7d {formatDuration(rec.existingDutyLoad.maximumRolling7Days)} · 24h{' '}
+                              {formatDuration(rec.existingDutyLoad.maximumRolling24Hours)} · UTC day{' '}
+                              {formatDuration(rec.existingDutyLoad.maximumUtcDay)}
+                            </span>
+                          )}
+                          {rec.projectedDutyLoad && (
+                            <span>
+                              <strong className="text-ink">Projected duty load:</strong>{' '}
+                              7d {formatDuration(rec.projectedDutyLoad.maximumRolling7Days)} · 24h{' '}
+                              {formatDuration(rec.projectedDutyLoad.maximumRolling24Hours)} · UTC day{' '}
+                              {formatDuration(rec.projectedDutyLoad.maximumUtcDay)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="shrink-0">
+                        <Button
+                          type="button"
+                          secondary={!isSelectedHere}
+                          className="w-full sm:w-auto text-xs py-1.5 px-3"
+                          aria-label={`Select ${rec.crew.name} (Rank #${rec.rank ?? '—'}) for ${slotTitle}`}
+                          aria-pressed={isSelectedHere}
+                          disabled={isBlockedBySibling || checking || submitting}
+                          onClick={() => void handleCandidateChange(rec.crew.crewId)}
+                        >
+                          {isBlockedBySibling
+                            ? 'Selected elsewhere'
+                            : isSelectedHere
+                              ? 'Selected'
+                              : 'Select'}
+                        </Button>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+
+            {/* Separate collapsible section for ineligible active candidates */}
+            {recData.ineligibleCandidates.length > 0 && (
+              <details
+                data-testid={`ineligible-section-${slotKey}`}
+                className="rounded-lg border border-amber-200 bg-amber-50/50 p-2.5 text-xs text-amber-950"
+              >
+                <summary className="cursor-pointer font-semibold select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-teal rounded">
+                  Ineligible active candidates ({recData.ineligibleCandidates.length}) — not selectable
+                </summary>
+                <p className="mt-1.5 text-[11px] text-amber-900/80">
+                  Inactive crew are intentionally excluded from recommendation results.
+                </p>
+                <ul className="mt-2 space-y-2">
+                  {recData.ineligibleCandidates.map((rec: CrewCandidateRecommendation) => (
+                    <li
+                      key={rec.crew.crewId}
+                      data-testid={`ineligible-card-${slotKey}-${rec.crew.crewId}`}
+                      className="rounded border border-amber-200 bg-white p-2.5 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-ink">{rec.crew.name}</span>
+                        <span className="text-[11px] text-muted">{rec.crew.licenseNo}</span>
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                          Ineligible
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-amber-900">{rec.explanation}</p>
+                      {rec.reasons.length > 0 && (
+                        <ul className="list-disc list-inside space-y-0.5 pl-1 text-[11px] text-amber-900">
+                          {rec.reasons.map((r, i) => (
+                            <li key={i}>
+                              <span className="font-semibold">{r.code}:</span> {r.explanation}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+
+            <p className="text-[11px] text-muted">{recData.policyNotice}</p>
+          </div>
+        )}
+      </section>
 
       <div className="grid gap-3 sm:grid-cols-3 items-end">
         <div className="sm:col-span-2">
@@ -685,11 +1027,15 @@ function RoleAssignmentSlot({
             disabled={checking || submitting}
           >
             <option value="">-- Choose {roleLabels[role]} candidate --</option>
-            {candidateCrew.map(c => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.licenseNo}) · {c.experienceYears} yrs exp · {c.active ? 'Active' : 'Inactive'}
-              </option>
-            ))}
+            {candidateCrew.map(c => {
+              const blocked = blockedCrewIds.has(c.id)
+              return (
+                <option key={c.id} value={c.id} disabled={blocked}>
+                  {c.name} ({c.licenseNo}) · {c.experienceYears} yrs exp · {c.active ? 'Active' : 'Inactive'}
+                  {blocked ? ' · Selected in another slot' : ''}
+                </option>
+              )
+            })}
           </select>
         </div>
 
@@ -737,7 +1083,7 @@ function RoleAssignmentSlot({
               )}
               {preview.decision.dutyLoad && (
                 <p className="text-emerald-900/80 text-[11px]">
-                  Duty Load: 24h {formatDuration(preview.decision.dutyLoad.maximumRolling24Hours)} · 7d{' '}
+                  Projected Duty Load: 24h {formatDuration(preview.decision.dutyLoad.maximumRolling24Hours)} · 7d{' '}
                   {formatDuration(preview.decision.dutyLoad.maximumRolling7Days)} · UTC day{' '}
                   {formatDuration(preview.decision.dutyLoad.maximumUtcDay)}
                 </p>
