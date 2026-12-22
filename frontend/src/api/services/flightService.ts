@@ -1,6 +1,6 @@
 import { apiClient } from '../client'
 import { expectedVersionHeaders } from '../versioning'
-import type { AssignmentView, BackendCrewRole, CandidateRecommendationsView, FlightCrewCoverage, FlightRequest, FlightStatus, FlightStatusRequest, FlightView, PageResponse, PaginationParams } from '../../types/api'
+import type { AssignmentView, BackendCrewRole, BatchAssignmentRequest, BatchAssignmentResult, CandidateRecommendationsView, FlightCrewCoverage, FlightRequest, FlightStatus, FlightStatusRequest, FlightView, PageResponse, PaginationParams } from '../../types/api'
 export interface FlightSearchParams extends PaginationParams { flightNumber?: string; status?: FlightStatus; aircraftId?: number; departureFrom?: string; departureUntil?: string }
 export const flightService = {
   search: (params: FlightSearchParams) => apiClient.get<PageResponse<FlightView>>('/flights', { params }),
@@ -12,4 +12,5 @@ export const flightService = {
   assignments: (flightId: number, params: PaginationParams & { activeOnly?: boolean }) => apiClient.get<PageResponse<AssignmentView>>(`/flights/${flightId}/assignments`, { params }),
   coverage: (flightId: number) => apiClient.get<FlightCrewCoverage>(`/flights/${flightId}/coverage`),
   candidates: (flightId: number, role: BackendCrewRole) => apiClient.get<CandidateRecommendationsView>(`/flights/${flightId}/candidates`, { params: { role } }),
+  assignBatch: (flight: FlightView, request: BatchAssignmentRequest) => apiClient.post<BatchAssignmentResult>(`/flights/${flight.id}/assignments/batch`, request, { headers: expectedVersionHeaders(flight) }),
 }

@@ -14,6 +14,7 @@ import {
   roleLabels,
 } from '../../api/live'
 import type {
+  ApiBatchFailure,
   AssignmentRequest,
   AssignmentView,
   BackendCrewRole,
@@ -72,6 +73,11 @@ export function FlightCrewAssignmentPage() {
   const navigate = useNavigate()
   const id = Number(flightId)
   const [refreshTick, setRefreshTick] = useState(0)
+  const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const [batchFeedback, setBatchFeedback] = useState<{
+    error: NormalizedApiError
+    failures: ApiBatchFailure[]
+  } | null>(null)
 
   const load = useMemo(
     () => async (): Promise<PageData> => {
@@ -114,6 +120,69 @@ export function FlightCrewAssignmentPage() {
         </div>
       </LiveHeader>
 
+      {notification && (
+        <div
+          role="alert"
+          className={`rounded-xl border p-4 text-sm flex items-center justify-between ${
+            notification.type === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : 'border-red-200 bg-red-50 text-red-900'
+          }`}
+        >
+          <span>{notification.message}</span>
+          <button
+            type="button"
+            className="text-xs font-semibold underline hover:no-underline ml-4"
+            onClick={() => setNotification(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {batchFeedback && (
+        <div
+          role="alert"
+          data-testid="batch-error-alert"
+          className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900 space-y-2"
+        >
+          <p className="font-bold text-sm">
+            {batchFeedback.error.code === 'BATCH_ASSIGNMENT_REJECTED'
+              ? 'Batch rejected — zero assignments were persisted'
+              : batchFeedback.error.kind === 'stale-version'
+                ? 'Flight changed (stale version) — review again'
+                : batchFeedback.error.kind === 'precondition'
+                  ? 'Missing version precondition (428)'
+                  : batchFeedback.error.kind === 'not-found'
+                    ? 'Resource not found (404)'
+                    : 'Batch assignment error — no automatic retry was sent'}
+          </p>
+          <p>{batchFeedback.error.message}</p>
+          {batchFeedback.failures.length > 0 && (
+            <ul className="space-y-1.5 list-disc list-inside pl-1" data-testid="batch-failure-list">
+              {batchFeedback.failures.map(failure => {
+                const member = state.data?.crew.find(c => c.id === failure.crewId)
+                return (
+                  <li key={`${failure.index}-${failure.crewId}`}>
+                    <span className="font-semibold">
+                      Item #{failure.index + 1} · {member?.name ?? `Crew ${failure.crewId}`} ({roleLabels[failure.assignedRole]}):
+                    </span>{' '}
+                    {failure.reasons.map(r => `${r.code}: ${r.explanation}`).join('; ')}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          <button
+            type="button"
+            className="text-xs font-semibold underline hover:no-underline"
+            onClick={() => setBatchFeedback(null)}
+          >
+            Dismiss batch error
+          </button>
+        </div>
+      )}
+
       <RemoteState state={state} />
 
       {state.data && (
@@ -121,7 +190,13 @@ export function FlightCrewAssignmentPage() {
           data={state.data}
           refreshTick={refreshTick}
           reload={handleReload}
-          onSwitchFlight={nextId => navigate(`/flights/${nextId}/assign`)}
+          setNotification={setNotification}
+          setBatchFeedback={setBatchFeedback}
+          onSwitchFlight={nextId => {
+            setNotification(null)
+            setBatchFeedback(null)
+            navigate(`/flights/${nextId}/assign`)
+          }}
         />
       )}
     </div>
@@ -132,11 +207,15 @@ function AssignmentWorkflow({
   data,
   refreshTick,
   reload,
+  setNotification,
+  setBatchFeedback,
   onSwitchFlight,
 }: {
   data: PageData
   refreshTick: number
   reload: () => void
+  setNotification: (value: { type: 'success' | 'error'; message: string } | null) => void
+  setBatchFeedback: (value: { error: NormalizedApiError; failures: ApiBatchFailure[] } | null) => void
   onSwitchFlight: (id: number) => void
 }) {
   const { flight, coverage, assignments, crew, allFlights, aircraft, types } = data
@@ -161,9 +240,14 @@ function AssignmentWorkflow({
   const totalAssigned = activeAssignments.length
 
   const [cancelBusy, setCancelBusy] = useState<number | null>(null)
-  const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [selectedBySlot, setSelectedBySlot] = useState<Record<string, number>>({})
+  const [eligibilityBySlot, setEligibilityBySlot] = useState<
+    Record<string, 'idle' | 'checking' | 'eligible' | 'ineligible'>
+  >({})
+  const [reviewOpen, setReviewOpen] = useState(false)
+  const [batchSubmitting, setBatchSubmitting] = useState(false)
+  const batchSubmittingRef = useRef(false)
   const [recommendationsByRole, setRecommendationsByRole] = useState<
     Partial<Record<BackendCrewRole, RoleRecommendationState>>
   >({})
@@ -183,6 +267,8 @@ function AssignmentWorkflow({
 
   useEffect(() => {
     setSelectedBySlot({})
+    setEligibilityBySlot({})
+    setReviewOpen(false)
     setRecommendationsByRole({})
     recGeneration.current = {
       PILOT: (recGeneration.current.PILOT ?? 0) + 1,
@@ -251,7 +337,164 @@ function AssignmentWorkflow({
       }
       return next
     })
+    if (crewId <= 0) {
+      setEligibilityBySlot(prev => {
+        if (!(slotKey in prev)) return prev
+        const next = { ...prev }
+        delete next[slotKey]
+        return next
+      })
+    }
   }, [])
+
+  const handleSlotEligibilityChange = useCallback(
+    (slotKey: string, state: 'idle' | 'checking' | 'eligible' | 'ineligible') => {
+      setEligibilityBySlot(prev => (prev[slotKey] === state ? prev : { ...prev, [slotKey]: state }))
+    },
+    []
+  )
+
+  const orderedVacantSlots = useMemo(() => {
+    if (!canAssign) return [] as Array<{ slotKey: string; slotTitle: string; role: BackendCrewRole }>
+    const slots: Array<{ slotKey: string; slotTitle: string; role: BackendCrewRole }> = []
+    if (activePilots.length === 0) {
+      slots.push({ slotKey: 'PILOT-0', slotTitle: 'Captain / Pilot in Command (PILOT)', role: 'PILOT' })
+    }
+    if (activeCopilots.length === 0) {
+      slots.push({ slotKey: 'COPILOT-0', slotTitle: 'First Officer / Co-Pilot (COPILOT)', role: 'COPILOT' })
+    }
+    for (let index = 0; index < minCabinCrew; index++) {
+      if (!activeCabinCrew[index]) {
+        slots.push({
+          slotKey: `CABIN_CREW-${index}`,
+          slotTitle: `Cabin Crew Position ${index + 1} of ${minCabinCrew} (CABIN_CREW)`,
+          role: 'CABIN_CREW',
+        })
+      }
+    }
+    return slots
+  }, [canAssign, activePilots.length, activeCopilots.length, activeCabinCrew, minCabinCrew])
+
+  const pendingBatchItems = useMemo(() => {
+    return orderedVacantSlots
+      .map(slot => {
+        const crewId = selectedBySlot[slot.slotKey] ?? 0
+        if (crewId <= 0) return null
+        const member = crew.find(c => c.id === crewId)
+        const recMatch = recommendationsByRole[slot.role]?.data?.eligibleCandidates.find(
+          r => r.crew.crewId === crewId
+        )
+        return {
+          ...slot,
+          crewId,
+          crewName: member?.name ?? recMatch?.crew.name ?? `Crew ${crewId}`,
+          licenseNo: member?.licenseNo ?? recMatch?.crew.licenseNo ?? 'N/A',
+          eligibilityState: eligibilityBySlot[slot.slotKey] ?? 'idle',
+        }
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+  }, [orderedVacantSlots, selectedBySlot, crew, recommendationsByRole, eligibilityBySlot])
+
+  const pendingSelectionSignature = pendingBatchItems
+    .map(item => `${item.slotKey}:${item.crewId}:${item.role}:${item.eligibilityState}`)
+    .join('|')
+
+  useEffect(() => {
+    setReviewOpen(false)
+  }, [flight.id, flight.version, canAssign, pendingSelectionSignature])
+
+  const batchValidationError = useMemo(() => {
+    if (pendingBatchItems.length === 0) return null
+    if (pendingBatchItems.length > 20) {
+      return 'A single atomic batch can contain at most 20 assignments.'
+    }
+    const seen = new Set<number>()
+    let pilots = 0
+    let copilots = 0
+    for (const item of pendingBatchItems) {
+      if (seen.has(item.crewId)) {
+        return `Duplicate crew selection detected (Crew ID ${item.crewId}). Select distinct crew members.`
+      }
+      seen.add(item.crewId)
+      if (item.role === 'PILOT' && ++pilots > 1) {
+        return 'Only one PILOT assignment is allowed per batch.'
+      }
+      if (item.role === 'COPILOT' && ++copilots > 1) {
+        return 'Only one COPILOT assignment is allowed per batch.'
+      }
+      if (item.eligibilityState === 'checking') {
+        return 'Wait for all eligibility checks to finish before reviewing the batch.'
+      }
+      if (item.eligibilityState !== 'eligible') {
+        return `Remove or replace ineligible selection for ${item.crewName} before confirming the batch.`
+      }
+    }
+    return null
+  }, [pendingBatchItems])
+
+  async function handleConfirmBatch() {
+    if (batchSubmittingRef.current) return
+    if (!canAssign || pendingBatchItems.length === 0 || batchValidationError) return
+    batchSubmittingRef.current = true
+    setBatchSubmitting(true)
+    setBatchFeedback(null)
+    setNotification(null)
+    const count = pendingBatchItems.length
+    const requestPayload = {
+      assignments: pendingBatchItems.map(item => ({
+        crewId: item.crewId,
+        assignedRole: item.role,
+      })),
+    }
+    try {
+      await flightService.assignBatch(flight, requestPayload)
+      setSelectedBySlot({})
+      setEligibilityBySlot({})
+      setReviewOpen(false)
+      setNotification({
+        type: 'success',
+        message: `All ${count} crew assignment${count === 1 ? '' : 's'} were committed atomically.`,
+      })
+      reload()
+    } catch (err) {
+      const norm = normalizeApiError(err)
+      setBatchFeedback({
+        error: norm,
+        failures: norm.code === 'BATCH_ASSIGNMENT_REJECTED' ? (norm.failures ?? []) : [],
+      })
+      setReviewOpen(false)
+      if (norm.code === 'BATCH_ASSIGNMENT_REJECTED') {
+        setSelectedBySlot({})
+        setEligibilityBySlot({})
+        reload()
+      } else if (norm.kind === 'stale-version') {
+        setNotification({
+          type: 'error',
+          message: 'Flight information changed before confirmation. Fresh flight data and version have been loaded; review again before confirming.',
+        })
+        reload()
+      } else if (norm.kind === 'not-found') {
+        setNotification({
+          type: 'error',
+          message: norm.message || 'The flight or one of the selected crew members no longer exists. Data has been refreshed.',
+        })
+        reload()
+      } else if (norm.kind === 'precondition') {
+        setNotification({
+          type: 'error',
+          message: norm.message || 'Missing flight version precondition. Reload the page before confirming.',
+        })
+      } else {
+        setNotification({
+          type: 'error',
+          message: norm.message || 'Batch assignment could not be completed. No automatic retry was sent.',
+        })
+      }
+    } finally {
+      batchSubmittingRef.current = false
+      setBatchSubmitting(false)
+    }
+  }
 
   async function handleCancel(assignment: AssignmentView) {
     setCancelBusy(assignment.id)
@@ -302,27 +545,6 @@ function AssignmentWorkflow({
           Flight ID: <span className="font-semibold text-ink">{flight.id}</span>
         </div>
       </section>
-
-      {/* Notification Banner */}
-      {notification && (
-        <div
-          role="alert"
-          className={`rounded-xl border p-4 text-sm flex items-center justify-between ${
-            notification.type === 'success'
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-              : 'border-red-200 bg-red-50 text-red-900'
-          }`}
-        >
-          <span>{notification.message}</span>
-          <button
-            type="button"
-            className="text-xs font-semibold underline hover:no-underline ml-4"
-            onClick={() => setNotification(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
 
       {/* Flight Information Panel */}
       <Panel title="Flight identity & aircraft specifications">
@@ -557,8 +779,96 @@ function AssignmentWorkflow({
         ) : (
           <>
             <p className="text-xs text-muted mb-4">
-              Select eligible candidates from ranked recommendations or role-specific dropdowns. Recommendations are advisory read-only snapshots; each assignment is explicitly confirmed and validated individually in its own backend transaction.
+              Select eligible candidates from ranked recommendations or role-specific dropdowns. Recommendations are advisory read-only snapshots. You can assign a single slot individually or review and submit all selected slots atomically in one transaction.
             </p>
+
+            {/* Atomic Multi-Crew Batch Review & Confirmation */}
+            {pendingBatchItems.length > 0 && (
+              <section
+                aria-label="Atomic roster review"
+                data-testid="batch-review-panel"
+                className="mb-6 rounded-xl border border-teal/30 bg-teal/5 p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-ink">
+                      Atomic multi-crew assignment ({pendingBatchItems.length} selected)
+                    </h4>
+                    <p className="text-xs text-muted">
+                      All selected assignments succeed together or none are persisted. Flight version {flight.id}:{flight.version} protects against flight edits; the server revalidates all scheduling rules under database locks.
+                    </p>
+                  </div>
+                  {!reviewOpen && (
+                    <Button
+                      type="button"
+                      className="w-full sm:w-auto"
+                      disabled={Boolean(batchValidationError) || batchSubmitting}
+                      onClick={() => {
+                        setBatchFeedback(null)
+                        setReviewOpen(true)
+                      }}
+                    >
+                      Review selected crew ({pendingBatchItems.length})
+                    </Button>
+                  )}
+                </div>
+
+                {batchValidationError && (
+                  <p role="alert" className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+                    {batchValidationError}
+                  </p>
+                )}
+
+                {reviewOpen && (
+                  <div
+                    data-testid="batch-review-summary"
+                    className="rounded-lg border border-line bg-white p-4 space-y-3"
+                  >
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-ink">
+                        Review roster for {flight.flightNumber} ({flight.sourceIataCode} → {flight.destinationIataCode})
+                      </p>
+                      <p className="text-xs text-muted">
+                        Departure: {utcDisplay(flight.departureTime)} · Total assignments: {pendingBatchItems.length}
+                      </p>
+                      <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded p-2">
+                        All {pendingBatchItems.length} assignments succeed together or none are persisted. Rankings and eligibility previews are advisory until server confirmation.
+                      </p>
+                    </div>
+                    <ul className="divide-y divide-line border border-line rounded-lg text-xs">
+                      {pendingBatchItems.map((item, idx) => (
+                        <li key={item.slotKey} className="p-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-bold text-ink">#{idx + 1} {item.crewName}</span>{' '}
+                            <span className="text-muted">({item.licenseNo} · ID {item.crewId})</span>
+                          </div>
+                          <span className="font-semibold text-teal">{roleLabels[item.role]}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                      <Button
+                        type="button"
+                        secondary
+                        disabled={batchSubmitting}
+                        onClick={() => setReviewOpen(false)}
+                      >
+                        Cancel / Back
+                      </Button>
+                      <Button
+                        type="button"
+                        disabled={batchSubmitting || Boolean(batchValidationError)}
+                        onClick={() => void handleConfirmBatch()}
+                      >
+                        {batchSubmitting
+                          ? 'Confirming...'
+                          : `Confirm all ${pendingBatchItems.length} assignments`}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
 
             <div className="space-y-6">
               {/* Slot: Pilot in Command */}
@@ -578,6 +888,7 @@ function AssignmentWorkflow({
                     .map(([, crewId]) => crewId)
                 )}
                 onSelectionChange={handleSlotSelectionChange}
+                onEligibilityChange={handleSlotEligibilityChange}
                 onConflictRefresh={message => {
                   reload()
                   setNotification({ type: 'error', message })
@@ -605,6 +916,7 @@ function AssignmentWorkflow({
                     .map(([, crewId]) => crewId)
                 )}
                 onSelectionChange={handleSlotSelectionChange}
+                onEligibilityChange={handleSlotEligibilityChange}
                 onConflictRefresh={message => {
                   reload()
                   setNotification({ type: 'error', message })
@@ -637,6 +949,7 @@ function AssignmentWorkflow({
                         .map(([, crewId]) => crewId)
                     )}
                     onSelectionChange={handleSlotSelectionChange}
+                    onEligibilityChange={handleSlotEligibilityChange}
                     onConflictRefresh={message => {
                       reload()
                       setNotification({ type: 'error', message })
@@ -703,6 +1016,7 @@ function RoleAssignmentSlot({
   selectedCrewId,
   blockedCrewIds,
   onSelectionChange,
+  onEligibilityChange,
   onConflictRefresh,
   onAssigned,
 }: {
@@ -718,6 +1032,7 @@ function RoleAssignmentSlot({
   selectedCrewId: number
   blockedCrewIds: Set<number>
   onSelectionChange: (slotKey: string, crewId: number) => void
+  onEligibilityChange: (slotKey: string, state: 'idle' | 'checking' | 'eligible' | 'ineligible') => void
   onConflictRefresh: (message: string) => void
   onAssigned: () => void
 }) {
@@ -740,9 +1055,10 @@ function RoleAssignmentSlot({
 
   useEffect(() => {
     onSelectionChange(slotKey, 0)
+    onEligibilityChange(slotKey, 'idle')
     setPreview(null)
     setError(null)
-  }, [currentAssigned?.id, flight.id, slotKey, onSelectionChange])
+  }, [currentAssigned?.id, flight.id, slotKey, onSelectionChange, onEligibilityChange])
 
   async function handleCandidateChange(crewId: number) {
     if (crewId > 0 && blockedCrewIds.has(crewId)) {
@@ -753,16 +1069,21 @@ function RoleAssignmentSlot({
         message: 'This crew member is already selected in another open position on this page.',
         fieldErrors: [],
         eligibility: null,
+        failures: null,
       })
       return
     }
     onSelectionChange(slotKey, crewId)
     setPreview(null)
     setError(null)
-    if (!crewId) return
+    if (!crewId) {
+      onEligibilityChange(slotKey, 'idle')
+      return
+    }
 
     const ticket = ++generation.current
     setChecking(true)
+    onEligibilityChange(slotKey, 'checking')
     const request: AssignmentRequest = {
       crewId,
       flightId: flight.id,
@@ -773,10 +1094,12 @@ function RoleAssignmentSlot({
       const response = await assignmentService.eligibility(request)
       if (ticket === generation.current) {
         setPreview({ decision: response.data, request })
+        onEligibilityChange(slotKey, response.data.eligible ? 'eligible' : 'ineligible')
       }
     } catch (err) {
       if (ticket === generation.current) {
         setError(normalizeApiError(err))
+        onEligibilityChange(slotKey, 'ineligible')
       }
     } finally {
       if (ticket === generation.current) {
