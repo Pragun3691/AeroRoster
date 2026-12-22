@@ -10,11 +10,18 @@ import com.aeroroster.persistence.repository.DutyAssignmentRepository;
 import com.aeroroster.persistence.repository.FlightRepository;
 import com.aeroroster.service.dto.*;
 import com.aeroroster.service.exception.AssignmentRejectedException;
+import com.aeroroster.service.exception.BatchAssignmentRejectedException;
 import com.aeroroster.service.exception.BusinessConflictException;
+import com.aeroroster.service.exception.InvalidInputException;
 import com.aeroroster.service.exception.ResourceNotFoundException;
 import com.aeroroster.service.validation.ServiceValidation;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -51,6 +58,73 @@ public class DutyAssignmentService {
             Crew member = locks.crew(request.crewId());
             Flight flight = lockFlightAndAircraft(request.flightId());
             return create(request, member, flight);
+        });
+    }
+
+    /** Atomically fills vacant positions on a single flight; rolls back all rows if any item fails. */
+    public BatchAssignmentResult assignBatch(Long flightId, BatchAssignmentRequest request, ExpectedVersion expected) {
+        validation.id(flightId);
+        validation.request(request);
+        List<BatchAssignmentItemRequest> items = request.assignments();
+        Set<Long> seenCrewIds = new HashSet<>();
+        int pilotCount = 0;
+        int copilotCount = 0;
+        for (BatchAssignmentItemRequest item : items) {
+            if (!seenCrewIds.add(item.crewId())) {
+                throw new InvalidInputException("Duplicate crewId in batch request: " + item.crewId());
+            }
+            if (item.assignedRole() == CrewRole.PILOT && ++pilotCount > 1) {
+                throw new InvalidInputException("Batch request may contain at most one PILOT assignment");
+            }
+            if (item.assignedRole() == CrewRole.COPILOT && ++copilotCount > 1) {
+                throw new InvalidInputException("Batch request may contain at most one COPILOT assignment");
+            }
+        }
+        List<Long> sortedCrewIds = seenCrewIds.stream().sorted().toList();
+        return transactions.write(() -> {
+            Instant evaluatedAt = eligibility.now();
+            // Global lock hierarchy: sorted distinct crew IDs -> flight -> aircraft.
+            Map<Long, Crew> lockedCrew = new HashMap<>(sortedCrewIds.size());
+            for (Long crewId : sortedCrewIds) {
+                lockedCrew.put(crewId, locks.crew(crewId));
+            }
+            Flight flight = lockFlightAndAircraft(flightId);
+            ExpectedVersion.check(expected, flight.getId(), flight.getVersion());
+
+            List<EligibilityDecision> decisions = new ArrayList<>(items.size());
+            List<BatchAssignmentRejectedException.ItemFailure> failures = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) {
+                BatchAssignmentItemRequest item = items.get(i);
+                Crew member = lockedCrew.get(item.crewId());
+                AssignmentRequest itemRequest = new AssignmentRequest(item.crewId(), flightId, item.assignedRole());
+                EligibilityDecision decision = eligibility.evaluate(itemRequest, member, flight, evaluatedAt);
+                decisions.add(decision);
+                if (!decision.eligible()) {
+                    failures.add(new BatchAssignmentRejectedException.ItemFailure(
+                            i, item.crewId(), item.assignedRole(), decision));
+                }
+            }
+            if (!failures.isEmpty()) {
+                throw new BatchAssignmentRejectedException(failures);
+            }
+
+            List<DutyAssignment> toSave = new ArrayList<>(items.size());
+            for (int i = 0; i < items.size(); i++) {
+                BatchAssignmentItemRequest item = items.get(i);
+                EligibilityDecision decision = decisions.get(i);
+                DutyAssignment assignment = new DutyAssignment();
+                assignment.setCrew(lockedCrew.get(item.crewId()));
+                assignment.setFlight(flight);
+                assignment.setAssignedRole(item.assignedRole());
+                assignment.setDutyStartTime(decision.dutyWindow().start());
+                assignment.setDutyEndTime(decision.dutyWindow().end());
+                toSave.add(assignment);
+            }
+            List<AssignmentView> created = assignments.saveAllAndFlush(toSave).stream()
+                    .map(ServiceViews::assignment).toList();
+            FlightCrewCoverage updatedCoverage = computeCoverage(flight);
+            return new BatchAssignmentResult(flightId, flight.getStatus(), evaluatedAt,
+                    created, updatedCoverage, SchedulingPolicy.NOTICE);
         });
     }
 
@@ -141,30 +215,35 @@ public class DutyAssignmentService {
         return transactions.read(() -> {
             Flight flight = flights.findById(flightId)
                     .orElseThrow(() -> new ResourceNotFoundException("Flight was not found"));
-            List<CrewRole> active = assignments.findActiveRoles(flightId);
-            List<RoleCoverage> roles = new ArrayList<>();
-            List<SchedulingReason> reasons = new ArrayList<>();
-            for (CrewRole role : CrewRole.values()) {
-                int required = role == CrewRole.CABIN_CREW ? flight.getAircraft().getAircraftType().getMinCabinCrew() : 1;
-                int count = (int) active.stream().filter(value -> value == role).count();
-                int missing = Math.max(0, required - count);
-                roles.add(new RoleCoverage(role, required, count, missing));
-                if (missing > 0) {
-                    SchedulingReasonCode code = switch (role) {
-                        case PILOT -> SchedulingReasonCode.MISSING_PILOT;
-                        case COPILOT -> SchedulingReasonCode.MISSING_COPILOT;
-                        case CABIN_CREW -> SchedulingReasonCode.MISSING_CABIN_CREW;
-                    };
-                    reasons.add(new SchedulingReason(code, "Flight needs " + missing + " additional " + role + " assignment(s)"));
-                }
-                if (role != CrewRole.CABIN_CREW && count > 1) {
-                    SchedulingReasonCode code = role == CrewRole.PILOT
-                            ? SchedulingReasonCode.EXCESS_PILOTS : SchedulingReasonCode.EXCESS_COPILOTS;
-                    reasons.add(new SchedulingReason(code, "Flight has multiple active " + role + " assignments"));
-                }
-            }
-            return new FlightCrewCoverage(flightId, flight.getStatus(), roles, reasons.isEmpty(), reasons, SchedulingPolicy.NOTICE);
+            return computeCoverage(flight);
         });
+    }
+
+    private FlightCrewCoverage computeCoverage(Flight flight) {
+        Long flightId = flight.getId();
+        List<CrewRole> active = assignments.findActiveRoles(flightId);
+        List<RoleCoverage> roles = new ArrayList<>();
+        List<SchedulingReason> reasons = new ArrayList<>();
+        for (CrewRole role : CrewRole.values()) {
+            int required = role == CrewRole.CABIN_CREW ? flight.getAircraft().getAircraftType().getMinCabinCrew() : 1;
+            int count = (int) active.stream().filter(value -> value == role).count();
+            int missing = Math.max(0, required - count);
+            roles.add(new RoleCoverage(role, required, count, missing));
+            if (missing > 0) {
+                SchedulingReasonCode code = switch (role) {
+                    case PILOT -> SchedulingReasonCode.MISSING_PILOT;
+                    case COPILOT -> SchedulingReasonCode.MISSING_COPILOT;
+                    case CABIN_CREW -> SchedulingReasonCode.MISSING_CABIN_CREW;
+                };
+                reasons.add(new SchedulingReason(code, "Flight needs " + missing + " additional " + role + " assignment(s)"));
+            }
+            if (role != CrewRole.CABIN_CREW && count > 1) {
+                SchedulingReasonCode code = role == CrewRole.PILOT
+                        ? SchedulingReasonCode.EXCESS_PILOTS : SchedulingReasonCode.EXCESS_COPILOTS;
+                reasons.add(new SchedulingReason(code, "Flight has multiple active " + role + " assignments"));
+            }
+        }
+        return new FlightCrewCoverage(flightId, flight.getStatus(), roles, reasons.isEmpty(), reasons, SchedulingPolicy.NOTICE);
     }
 
     private AssignmentView create(AssignmentRequest request, Crew member, Flight flight) {

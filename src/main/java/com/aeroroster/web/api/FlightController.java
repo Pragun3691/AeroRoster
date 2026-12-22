@@ -88,4 +88,12 @@ public class FlightController {
             @RequestParam CrewRole role) {
         return ranking.rankForFlight(flightId, role);
     }
+
+    @PostMapping(value = "/{flightId}/assignments/batch", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<BatchAssignmentResult> assignBatch(@PathVariable @Positive Long flightId,
+            @Valid @RequestBody BatchAssignmentRequest request,
+            @RequestHeader(name = ApiPreconditions.HEADER, required = false) String expectedVersion) {
+        BatchAssignmentResult result = duties.assignBatch(flightId, request, ApiPreconditions.require(expectedVersion));
+        return ResponseEntity.created(URI.create("/api/v1/flights/" + flightId + "/assignments")).body(result);
+    }
 }

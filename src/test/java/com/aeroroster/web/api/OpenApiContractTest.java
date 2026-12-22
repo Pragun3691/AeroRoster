@@ -60,7 +60,7 @@ class OpenApiContractTest {
         int documented = 0;
         for (JsonNode path : spec.get("paths")) documented += path.size();
         assertEquals(actual, documented);
-        assertEquals(43, actual);
+        assertEquals(44, actual);
     }
 
     @Test
@@ -99,7 +99,7 @@ class OpenApiContractTest {
                 }
             }
         }
-        assertEquals(13, conditionalCount);
+        assertEquals(14, conditionalCount);
     }
 
     @Test
@@ -112,6 +112,7 @@ class OpenApiContractTest {
                 UnavailabilityView.class, UnavailabilityConflictView.class, EligibilityDecision.class,
                 FlightCrewCoverage.class, RoleCoverage.class, DutyWindow.class, DutyLoad.class,
                 CandidateCrewSummary.class, CrewCandidateRecommendation.class, CandidateRecommendationsView.class,
+                BatchAssignmentItemRequest.class, BatchAssignmentRequest.class, BatchAssignmentResult.class,
                 SchedulingPolicy.class, SchedulingReason.class, ApiError.class, ApiFieldError.class, PageResponse.class)) {
             JsonNode properties = spec.get("components").get("schemas").get(type.getSimpleName()).get("properties");
             assertEquals(type.getRecordComponents().length, properties.size(), type.getSimpleName());

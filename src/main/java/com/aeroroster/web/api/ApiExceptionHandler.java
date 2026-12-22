@@ -98,6 +98,21 @@ public class ApiExceptionHandler {
         return errors.response(HttpStatus.NOT_FOUND, "NOT_FOUND", "Resource was not found", request, List.of(), null);
     }
 
+    @ExceptionHandler(BatchAssignmentRejectedException.class)
+    public ResponseEntity<ApiError> batchAssignment(BatchAssignmentRejectedException exception, HttpServletRequest request) {
+        List<ApiFieldError> details = exception.getFailures().stream()
+                .map(failure -> new ApiFieldError(
+                        "assignments[" + failure.index() + "]",
+                        "crewId=" + failure.crewId() + ", role=" + failure.assignedRole() + ": "
+                                + failure.decision().reasons().stream()
+                                        .map(reason -> reason.code() + " - " + reason.explanation())
+                                        .collect(java.util.stream.Collectors.joining("; "))))
+                .toList();
+        return errors.response(HttpStatus.CONFLICT, "BATCH_ASSIGNMENT_REJECTED",
+                exception.getMessage(), request, details,
+                exception.getFailures().isEmpty() ? null : exception.getFailures().getFirst().decision());
+    }
+
     @ExceptionHandler(AssignmentRejectedException.class)
     public ResponseEntity<ApiError> assignment(AssignmentRejectedException exception, HttpServletRequest request) {
         return errors.response(HttpStatus.CONFLICT, "ASSIGNMENT_REJECTED", "Assignment does not satisfy the scheduling rules",

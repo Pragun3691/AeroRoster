@@ -48,6 +48,7 @@ Risks include malformed requests, mass assignment of managed fields, inconsisten
 | `GET /api/v1/flights/{flightId}/assignments` | activeOnly, page, size | None | AssignmentPage | 200 |
 | `GET /api/v1/flights/{flightId}/coverage` |  | None | FlightCrewCoverage | 200 |
 | `GET /api/v1/flights/{flightId}/candidates` | role | None | CandidateRecommendationsView | 200 |
+| `POST /api/v1/flights/{flightId}/assignments/batch` |  | BatchAssignmentRequest | BatchAssignmentResult | 201 |
 | `POST /api/v1/assignments/eligibility` |  | AssignmentRequest | EligibilityDecision | 200 |
 | `POST /api/v1/assignments` |  | AssignmentRequest | AssignmentView | 201 |
 | `GET /api/v1/assignments/{assignmentId}` |  | None | AssignmentView | 200 |

@@ -1,0 +1,342 @@
+package com.aeroroster.service;
+
+import com.aeroroster.persistence.entity.AssignmentStatus;
+import com.aeroroster.persistence.entity.CrewRole;
+import com.aeroroster.persistence.entity.FlightStatus;
+import com.aeroroster.persistence.repository.AircraftTypeRepository;
+import com.aeroroster.persistence.repository.AirportRepository;
+import com.aeroroster.persistence.repository.QualificationRepository;
+import com.aeroroster.service.dto.*;
+import com.aeroroster.service.exception.BatchAssignmentRejectedException;
+import com.aeroroster.service.exception.InvalidInputException;
+import com.aeroroster.service.exception.ResourceNotFoundException;
+import com.aeroroster.service.exception.StaleVersionException;
+import com.aeroroster.support.FixedClockConfiguration;
+import com.aeroroster.support.PostgresTest;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@PostgresTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(FixedClockConfiguration.class)
+class BatchAssignmentIntegrationTest {
+    @Value("${local.server.port}") int port;
+    @Autowired DutyAssignmentService duties;
+    @Autowired CrewService crewService;
+    @Autowired AircraftService aircraftService;
+    @Autowired FlightService flightService;
+    @Autowired QualificationService qualificationService;
+    @Autowired AircraftTypeRepository types;
+    @Autowired AirportRepository airports;
+    @Autowired QualificationRepository qualifications;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired JsonMapper json;
+
+    private record Fixture(FlightView flight, CrewView pilot, CrewView copilot, CrewView cabin1, CrewView cabin2,
+                           CrewView unqualCabin, Long typeId, Long del, Long bom, AircraftView plane) {}
+
+    private Fixture createFixture() {
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        Long typeId = types.findByModel("Airbus A320").orElseThrow().getId();
+        Long pilotQual = qualifications.findByAircraftTypeIdAndRequiredRole(typeId, CrewRole.PILOT).orElseThrow().getId();
+        Long copilotQual = qualifications.findByAircraftTypeIdAndRequiredRole(typeId, CrewRole.COPILOT).orElseThrow().getId();
+        Long cabinQual = qualifications.findByAircraftTypeIdAndRequiredRole(typeId, CrewRole.CABIN_CREW).orElseThrow().getId();
+        Long del = airports.findByIataCode("DEL").orElseThrow().getId();
+        Long bom = airports.findByIataCode("BOM").orElseThrow().getId();
+        AircraftView plane = aircraftService.register(new AircraftRequest("BT-" + tag, typeId));
+        FlightView flight = flightService.create(new FlightRequest("BT-" + tag.substring(0, 5), del, bom, plane.id(),
+                Instant.parse("2026-12-25T08:00:00Z"), Instant.parse("2026-12-25T10:00:00Z")));
+
+        CrewView pilot = crewService.create(new CrewRequest("Batch Pilot", CrewRole.PILOT, "BTP-" + tag, 8, "9200000001"));
+        CrewView copilot = crewService.create(new CrewRequest("Batch Copilot", CrewRole.COPILOT, "BTC-" + tag, 5, "9200000002"));
+        CrewView cabin1 = crewService.create(new CrewRequest("Batch Cabin 1", CrewRole.CABIN_CREW, "BTF1-" + tag, 3, "9200000003"));
+        CrewView cabin2 = crewService.create(new CrewRequest("Batch Cabin 2", CrewRole.CABIN_CREW, "BTF2-" + tag, 4, "9200000004"));
+        CrewView unqualCabin = crewService.create(new CrewRequest("Unqual Cabin", CrewRole.CABIN_CREW, "BTU-" + tag, 2, "9200000005"));
+
+        qualificationService.grant(pilot.id(), new QualificationGrantRequest(pilotQual, LocalDate.of(2027, 12, 31)));
+        qualificationService.grant(copilot.id(), new QualificationGrantRequest(copilotQual, LocalDate.of(2027, 12, 31)));
+        qualificationService.grant(cabin1.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        qualificationService.grant(cabin2.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        return new Fixture(flight, pilot, copilot, cabin1, cabin2, unqualCabin, typeId, del, bom, plane);
+    }
+
+    @Test
+    @Transactional
+    void commitsPartialAndFullBatchInRequestOrderAndFlightVersionDoesNotIncrement() {
+        Fixture f = createFixture();
+        long initialFlightVersion = f.flight().version();
+
+        // Partial staffing (PILOT + CABIN_CREW) is allowed; coverage accurately reflects remaining vacancies.
+        BatchAssignmentResult partial = duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                        new BatchAssignmentItemRequest(f.cabin1().id(), CrewRole.CABIN_CREW))),
+                new ExpectedVersion(f.flight().id(), initialFlightVersion));
+
+        assertEquals(2, partial.assignments().size());
+        assertEquals(List.of(f.pilot().id(), f.cabin1().id()),
+                partial.assignments().stream().map(AssignmentView::crewId).toList());
+        assertFalse(partial.coverage().minimumStaffingSatisfied());
+        // Documented behavior: assignment writes do not increment flight.version.
+        assertEquals(initialFlightVersion, flightService.get(f.flight().id()).version());
+
+        // Fill remaining vacant positions using the same flight version (still valid because flight entity did not change).
+        BatchAssignmentResult rest = duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT),
+                        new BatchAssignmentItemRequest(f.cabin2().id(), CrewRole.CABIN_CREW))),
+                new ExpectedVersion(f.flight().id(), initialFlightVersion));
+
+        assertEquals(2, rest.assignments().size());
+        assertTrue(rest.coverage().minimumStaffingSatisfied());
+    }
+
+    @Test
+    @Transactional
+    void rollsBackEntireBatchWhenFinalItemIsInvalidAndReportsAllFailures() {
+        Fixture f = createFixture();
+        int before = jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                Integer.class, f.flight().id());
+
+        BatchAssignmentRejectedException ex = assertThrows(BatchAssignmentRejectedException.class,
+                () -> duties.assignBatch(f.flight().id(),
+                        new BatchAssignmentRequest(List.of(
+                                new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                                new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT),
+                                new BatchAssignmentItemRequest(f.unqualCabin().id(), CrewRole.CABIN_CREW))),
+                        new ExpectedVersion(f.flight().id(), f.flight().version())));
+
+        assertEquals(1, ex.getFailures().size());
+        assertEquals(2, ex.getFailures().getFirst().index());
+        assertEquals(f.unqualCabin().id(), ex.getFailures().getFirst().crewId());
+        assertEquals(before, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                Integer.class, f.flight().id()));
+    }
+
+    @Test
+    @Transactional
+    void collectsMultipleFailuresInStableRequestOrderWithZeroWrites() {
+        Fixture f = createFixture();
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        CrewView unqualPilot = crewService.create(new CrewRequest("No Qual Pilot", CrewRole.PILOT, "BTNP-" + tag, 6, "9200000077"));
+
+        BatchAssignmentRejectedException ex = assertThrows(BatchAssignmentRejectedException.class,
+                () -> duties.assignBatch(f.flight().id(),
+                        new BatchAssignmentRequest(List.of(
+                                new BatchAssignmentItemRequest(unqualPilot.id(), CrewRole.PILOT),
+                                new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT),
+                                new BatchAssignmentItemRequest(f.unqualCabin().id(), CrewRole.CABIN_CREW))),
+                        new ExpectedVersion(f.flight().id(), f.flight().version())));
+
+        assertEquals(List.of(0, 2), ex.getFailures().stream().map(BatchAssignmentRejectedException.ItemFailure::index).toList());
+        assertEquals(List.of(unqualPilot.id(), f.unqualCabin().id()),
+                ex.getFailures().stream().map(BatchAssignmentRejectedException.ItemFailure::crewId).toList());
+        assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                Integer.class, f.flight().id()));
+    }
+
+    @Test
+    void rollsBackFirstInsertedRowWhenDatabaseConstraintFailsOnSecondRow() {
+        Fixture f = createFixture();
+        String fn = "t04b_fail_second_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String trg = "trg_" + fn;
+        try {
+            jdbc.execute("create function " + fn + "() returns trigger as $$ begin "
+                    + "if new.flight_id = " + f.flight().id() + " and new.assigned_role = 'COPILOT' then "
+                    + "raise exception 'simulated constraint violation on second row' using errcode = '23514'; "
+                    + "end if; return new; end; $$ language plpgsql");
+            jdbc.execute("create trigger " + trg + " before insert on duty_assignment "
+                    + "for each row execute function " + fn + "()");
+
+            assertThrows(RuntimeException.class, () -> duties.assignBatch(f.flight().id(),
+                    new BatchAssignmentRequest(List.of(
+                            new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                            new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
+                    new ExpectedVersion(f.flight().id(), f.flight().version())));
+
+            // First row (PILOT) must have been completely rolled back.
+            assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                    Integer.class, f.flight().id()));
+        } finally {
+            jdbc.execute("drop trigger if exists " + trg + " on duty_assignment");
+            jdbc.execute("drop function if exists " + fn + "()");
+            jdbc.update("delete from duty_assignment where flight_id = ?", f.flight().id());
+            jdbc.update("delete from flight where id = ?", f.flight().id());
+            jdbc.update("delete from flight_audit where flight_id = ? and flight_number = ?",
+                    f.flight().id(), f.flight().flightNumber());
+            jdbc.update("delete from crew_qualification where crew_id in (?, ?, ?, ?, ?)",
+                    f.pilot().id(), f.copilot().id(), f.cabin1().id(), f.cabin2().id(), f.unqualCabin().id());
+            jdbc.update("delete from crew where id in (?, ?, ?, ?, ?)",
+                    f.pilot().id(), f.copilot().id(), f.cabin1().id(), f.cabin2().id(), f.unqualCabin().id());
+            jdbc.update("delete from aircraft where id = ?", f.plane().id());
+        }
+    }
+
+    @Test
+    @Transactional
+    void rejectsDuplicatesFilledCockpitRolesMissingResourcesStaleVersionAndLifecycleStates() {
+        Fixture f = createFixture();
+        ExpectedVersion ev = new ExpectedVersion(f.flight().id(), f.flight().version());
+
+        // Duplicate crewId -> 400 InvalidInputException
+        assertThrows(InvalidInputException.class, () -> duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.cabin1().id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(f.cabin1().id(), CrewRole.CABIN_CREW))), ev));
+
+        // Duplicate cockpit role -> 400 InvalidInputException
+        assertThrows(InvalidInputException.class, () -> duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                        new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.PILOT))), ev));
+
+        // Missing crew -> 404 ResourceNotFoundException
+        assertThrows(ResourceNotFoundException.class, () -> duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(99999999L, CrewRole.PILOT))), ev));
+
+        // Missing flight -> 404 ResourceNotFoundException
+        assertThrows(ResourceNotFoundException.class, () -> duties.assignBatch(99999999L,
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT))),
+                new ExpectedVersion(99999999L, 0)));
+
+        // Stale flight version -> 409 StaleVersionException
+        assertThrows(StaleVersionException.class, () -> duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT))),
+                new ExpectedVersion(f.flight().id(), f.flight().version() + 99)));
+
+        // Existing filled cockpit role -> structured rejection without persisting cabin1
+        duties.assign(new AssignmentRequest(f.pilot().id(), f.flight().id(), CrewRole.PILOT));
+        assertThrows(BatchAssignmentRejectedException.class, () -> duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.cabin1().id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT))), ev));
+        assertEquals(1, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ? and status = 'ACTIVE'",
+                Integer.class, f.flight().id()));
+
+        // Departed flight -> rejected
+        FlightView departed = flightService.create(new FlightRequest("BT-D-" + UUID.randomUUID().toString().substring(0, 4),
+                f.del(), f.bom(), f.plane().id(),
+                Instant.parse("2026-11-18T12:00:00Z"), Instant.parse("2026-11-18T14:00:00Z")));
+        assertThrows(BatchAssignmentRejectedException.class, () -> duties.assignBatch(departed.id(),
+                new BatchAssignmentRequest(List.of(new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
+                new ExpectedVersion(departed.id(), departed.version())));
+
+        // Cancelled flight -> rejected
+        FlightView cancelled = flightService.create(new FlightRequest("BT-X-" + UUID.randomUUID().toString().substring(0, 4),
+                f.del(), f.bom(), f.plane().id(),
+                Instant.parse("2026-12-26T08:00:00Z"), Instant.parse("2026-12-26T10:00:00Z")));
+        FlightView cancelledNow = flightService.cancel(cancelled.id());
+        assertThrows(BatchAssignmentRejectedException.class, () -> duties.assignBatch(cancelledNow.id(),
+                new BatchAssignmentRequest(List.of(new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
+                new ExpectedVersion(cancelledNow.id(), cancelledNow.version())));
+
+        // Completed flight -> rejected
+        FlightView completed = flightService.create(new FlightRequest("BT-M-" + UUID.randomUUID().toString().substring(0, 4),
+                f.del(), f.bom(), f.plane().id(),
+                Instant.parse("2026-11-18T08:00:00Z"), Instant.parse("2026-11-18T10:00:00Z")));
+        FlightView completedNow = flightService.changeStatus(completed.id(), FlightStatus.COMPLETED);
+        assertThrows(BatchAssignmentRejectedException.class, () -> duties.assignBatch(completedNow.id(),
+                new BatchAssignmentRequest(List.of(new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
+                new ExpectedVersion(completedNow.id(), completedNow.version())));
+    }
+
+    @Test
+    @Transactional
+    void v4PartialUniqueIndexBlocksDuplicateActiveCockpitRoleWhileAllowingCancelledHistory() {
+        Fixture f = createFixture();
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        CrewView secondPilot = crewService.create(new CrewRequest("Second Pilot", CrewRole.PILOT, "BTP2-" + tag, 7, "9200000099"));
+
+        // Direct insert of a CANCELLED historical PILOT row is allowed alongside an ACTIVE PILOT row.
+        AssignmentView active = duties.assign(new AssignmentRequest(f.pilot().id(), f.flight().id(), CrewRole.PILOT));
+        assertEquals(AssignmentStatus.ACTIVE, active.status());
+        jdbc.update("""
+                insert into duty_assignment (crew_id, flight_id, assigned_role, duty_start_time, duty_end_time, status)
+                values (?, ?, 'PILOT', '2026-12-25T07:00:00Z', '2026-12-25T10:30:00Z', 'CANCELLED')
+                """, secondPilot.id(), f.flight().id());
+
+        // Direct insert of a second ACTIVE PILOT on the same flight must fail V4 partial unique index (23505).
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update("""
+                insert into duty_assignment (crew_id, flight_id, assigned_role, duty_start_time, duty_end_time, status)
+                values (?, ?, 'PILOT', '2026-12-25T07:00:00Z', '2026-12-25T10:30:00Z', 'ACTIVE')
+                """, secondPilot.id(), f.flight().id()));
+    }
+
+    @Test
+    void httpBatchEndpointEnforces428And409And201WithCleanup() throws Exception {
+        Fixture f = createFixture();
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            String url = "http://127.0.0.1:" + port + "/api/v1/flights/" + f.flight().id() + "/assignments/batch";
+            String payload = "{\"assignments\":[{\"crewId\":" + f.pilot().id() + ",\"assignedRole\":\"PILOT\"},"
+                    + "{\"crewId\":" + f.unqualCabin().id() + ",\"assignedRole\":\"CABIN_CREW\"}]}";
+
+            // Missing X-Expected-Version -> 428
+            HttpResponse<String> missing = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(428, missing.statusCode());
+
+            // Stale X-Expected-Version -> 409 STALE_VERSION
+            HttpResponse<String> stale = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .header("X-Expected-Version", f.flight().id() + ":99")
+                    .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(409, stale.statusCode());
+            assertEquals("STALE_VERSION", json.readTree(stale.body()).get("code").asString());
+
+            // Policy rejection -> 409 BATCH_ASSIGNMENT_REJECTED with per-item fieldErrors & 0 rows persisted
+            HttpResponse<String> rejected = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .header("X-Expected-Version", f.flight().id() + ":" + f.flight().version())
+                    .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(409, rejected.statusCode());
+            JsonNode err = json.readTree(rejected.body());
+            assertEquals("BATCH_ASSIGNMENT_REJECTED", err.get("code").asString());
+            assertEquals(1, err.get("fieldErrors").size());
+            assertEquals("assignments[1]", err.get("fieldErrors").get(0).get("field").asString());
+            assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
+                    Integer.class, f.flight().id()));
+
+            // Valid batch -> 201 Created
+            String okPayload = "{\"assignments\":[{\"crewId\":" + f.pilot().id() + ",\"assignedRole\":\"PILOT\"},"
+                    + "{\"crewId\":" + f.copilot().id() + ",\"assignedRole\":\"COPILOT\"}]}";
+            HttpResponse<String> ok = client.send(HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .header("X-Expected-Version", f.flight().id() + ":" + f.flight().version())
+                    .POST(HttpRequest.BodyPublishers.ofString(okPayload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(201, ok.statusCode());
+            assertEquals(2, json.readTree(ok.body()).get("assignments").size());
+        } finally {
+            // Strictly test-owned cleanup only.
+            jdbc.update("delete from duty_assignment where flight_id = ?", f.flight().id());
+            jdbc.update("delete from flight where id = ?", f.flight().id());
+            jdbc.update("delete from flight_audit where flight_id = ? and flight_number = ?",
+                    f.flight().id(), f.flight().flightNumber());
+            jdbc.update("delete from crew_qualification where crew_id in (?, ?, ?, ?, ?)",
+                    f.pilot().id(), f.copilot().id(), f.cabin1().id(), f.cabin2().id(), f.unqualCabin().id());
+            jdbc.update("delete from crew where id in (?, ?, ?, ?, ?)",
+                    f.pilot().id(), f.copilot().id(), f.cabin1().id(), f.cabin2().id(), f.unqualCabin().id());
+            jdbc.update("delete from aircraft where id = ?", f.plane().id());
+        }
+    }
+}
