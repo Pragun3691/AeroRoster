@@ -1,6 +1,6 @@
 /** Existing demo UI enum; deliberately retained until a later API migration maps it. */
 export type CrewRole = 'PILOT' | 'CO_PILOT' | 'CABIN_CREW'
-/** Frozen OpenAPI 1.1.0 enum used by API service contracts. */
+/** OpenAPI 1.2.0 enum used by API service contracts. */
 export type BackendCrewRole = 'PILOT' | 'COPILOT' | 'CABIN_CREW'
 export type FlightStatus = 'SCHEDULED' | 'COMPLETED' | 'CANCELLED'
 export type AssignmentStatus = 'ACTIVE' | 'CANCELLED'
@@ -30,6 +30,9 @@ export interface SchedulingReason { code: SchedulingReasonCode; explanation: str
 export interface EligibilityDecision { eligible: boolean; dutyWindow: DutyWindow | null; dutyLoad: DutyLoad | null; reasons: SchedulingReason[]; policy: SchedulingPolicy; policyNotice: string }
 export interface RoleCoverage { role: BackendCrewRole; required: number; active: number; missing: number }
 export interface FlightCrewCoverage { flightId: number; flightStatus: FlightStatus; roles: RoleCoverage[]; minimumStaffingSatisfied: boolean; reasons: SchedulingReason[]; policyNotice: string }
+export interface CandidateCrewSummary { crewId: number; name: string; licenseNo: string; role: BackendCrewRole; active: boolean; experienceYears: number }
+export interface CrewCandidateRecommendation { crew: CandidateCrewSummary; eligible: boolean; rank: number | null; dutyWindow: DutyWindow | null; existingDutyLoad: DutyLoad | null; projectedDutyLoad: DutyLoad | null; reasons: SchedulingReason[]; explanation: string }
+export interface CandidateRecommendationsView { flightId: number; role: BackendCrewRole; flightStatus: FlightStatus; evaluatedAt: string; policy: SchedulingPolicy; policyNotice: string; eligibleCount: number; ineligibleCount: number; eligibleCandidates: CrewCandidateRecommendation[]; ineligibleCandidates: CrewCandidateRecommendation[] }
 export interface UnavailabilityRequest { startTime: string; endTime: string; reason: string }
 export interface UnavailabilityView extends VersionedResource { crewId: number; startTime: string; endTime: string; reason: string }
 export interface UnavailabilityConflictView { conflicts: boolean }
