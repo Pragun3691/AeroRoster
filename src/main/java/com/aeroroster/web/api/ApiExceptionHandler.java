@@ -1,6 +1,7 @@
 package com.aeroroster.web.api;
 
 import com.aeroroster.service.exception.*;
+import com.aeroroster.web.api.dto.ApiBatchFailure;
 import com.aeroroster.web.api.dto.ApiError;
 import com.aeroroster.web.api.dto.ApiFieldError;
 import jakarta.servlet.http.HttpServletRequest;
@@ -108,9 +109,14 @@ public class ApiExceptionHandler {
                                         .map(reason -> reason.code() + " - " + reason.explanation())
                                         .collect(java.util.stream.Collectors.joining("; "))))
                 .toList();
+        List<ApiBatchFailure> structured = exception.getFailures().stream()
+                .map(failure -> new ApiBatchFailure(
+                        failure.index(), failure.crewId(), failure.assignedRole(), failure.decision().reasons()))
+                .toList();
         return errors.response(HttpStatus.CONFLICT, "BATCH_ASSIGNMENT_REJECTED",
                 exception.getMessage(), request, details,
-                exception.getFailures().isEmpty() ? null : exception.getFailures().getFirst().decision());
+                exception.getFailures().isEmpty() ? null : exception.getFailures().getFirst().decision(),
+                structured);
     }
 
     @ExceptionHandler(AssignmentRejectedException.class)

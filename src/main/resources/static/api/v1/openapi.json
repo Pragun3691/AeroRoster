@@ -2788,8 +2788,8 @@
         "tags": [
           "Flights"
         ],
-        "summary": "Atomically assign multiple crew members to vacant positions on a flight",
-        "description": "Fills 1 to 20 vacant crew positions on a single flight inside one atomic READ_COMMITTED transaction. Acquires locks in strict global order (distinct sorted crew IDs ascending, then flight, then aircraft) before revalidating all requested items at a single UTC instant (evaluatedAt). If any item fails validation, zero rows are persisted and HTTP 409 BATCH_ASSIGNMENT_REJECTED returns ordered per-item details in fieldErrors plus the first failing EligibilityDecision in eligibility. Does not replace or cancel existing assignments. NOTE: X-Expected-Version validates the flight entity's id:version (schedule, aircraft, status changes) and does NOT increment on assignment mutations; competing staffing changes are serialized via the flight row lock and authoritative revalidation under locks.",
+        "summary": "Atomically add multiple active crew assignments to a flight",
+        "description": "Adds 1 to 20 new ACTIVE crew assignments to a single flight inside one atomic READ_COMMITTED transaction, without replacing or cancelling existing assignments. Minimum cabin crew is a lower bound, not a maximum cap. Acquires locks in strict global order (distinct sorted crew IDs ascending, then flight, then aircraft), checks flight X-Expected-Version, then captures one shared UTC instant (evaluatedAt) immediately before authoritative eligibility evaluation. If any item fails validation, zero rows are persisted and HTTP 409 BATCH_ASSIGNMENT_REJECTED returns ordered per-item details in failures (plus backward-compatible fieldErrors and the first failing EligibilityDecision in eligibility). NOTE: X-Expected-Version validates the flight entity's id:version (schedule, aircraft, status changes) and does NOT increment on assignment mutations; competing staffing changes are serialized via the flight row lock and authoritative revalidation under locks.",
         "parameters": [
           {
             "name": "flightId",
@@ -3845,7 +3845,8 @@
               "HOST_NOT_ALLOWED",
               "INTERNAL_ERROR",
               "STALE_VERSION",
-              "PRECONDITION_REQUIRED"
+              "PRECONDITION_REQUIRED",
+              "BATCH_ASSIGNMENT_REJECTED"
             ]
           },
           "message": {
@@ -3874,6 +3875,20 @@
                 "type": "null"
               }
             ]
+          },
+          "failures": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ApiBatchFailure"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Ordered per-item rejection details for 409 BATCH_ASSIGNMENT_REJECTED; null for unrelated errors."
           }
         },
         "required": [
@@ -3882,7 +3897,8 @@
           "timestamp",
           "path",
           "fieldErrors",
-          "eligibility"
+          "eligibility",
+          "failures"
         ]
       },
       "PageResponse": {
@@ -4363,7 +4379,8 @@
         },
         "required": [
           "assignments"
-        ]
+        ],
+        "description": "Atomic batch request to add new active crew assignments to a single flight without replacing or cancelling existing rows."
       },
       "BatchAssignmentResult": {
         "type": "object",
@@ -4399,6 +4416,35 @@
           "assignments",
           "coverage",
           "policyNotice"
+        ]
+      },
+      "ApiBatchFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "crewId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "assignedRole": {
+            "$ref": "#/components/schemas/CrewRole"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchedulingReason"
+            }
+          }
+        },
+        "required": [
+          "index",
+          "crewId",
+          "assignedRole",
+          "reasons"
         ]
       }
     },

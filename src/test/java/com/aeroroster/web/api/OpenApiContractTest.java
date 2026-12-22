@@ -113,7 +113,8 @@ class OpenApiContractTest {
                 FlightCrewCoverage.class, RoleCoverage.class, DutyWindow.class, DutyLoad.class,
                 CandidateCrewSummary.class, CrewCandidateRecommendation.class, CandidateRecommendationsView.class,
                 BatchAssignmentItemRequest.class, BatchAssignmentRequest.class, BatchAssignmentResult.class,
-                SchedulingPolicy.class, SchedulingReason.class, ApiError.class, ApiFieldError.class, PageResponse.class)) {
+                SchedulingPolicy.class, SchedulingReason.class, ApiError.class, ApiFieldError.class,
+                ApiBatchFailure.class, PageResponse.class)) {
             JsonNode properties = spec.get("components").get("schemas").get(type.getSimpleName()).get("properties");
             assertEquals(type.getRecordComponents().length, properties.size(), type.getSimpleName());
             for (var field : type.getRecordComponents()) {
@@ -137,6 +138,14 @@ class OpenApiContractTest {
                 assertEquals(type.getEnumConstants()[index].name(), values.get(index).asString());
             }
         }
+        JsonNode errorCodes = spec.get("components").get("schemas").get("ApiError").get("properties").get("code").get("enum");
+        boolean hasBatchRejected = false;
+        for (JsonNode code : errorCodes) {
+            if ("BATCH_ASSIGNMENT_REJECTED".equals(code.asString())) {
+                hasBatchRejected = true;
+            }
+        }
+        assertTrue(hasBatchRejected, "ApiError.code enum must contain BATCH_ASSIGNMENT_REJECTED");
         verifyReferences(spec);
     }
 

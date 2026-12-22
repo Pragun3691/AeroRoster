@@ -61,7 +61,10 @@ public class DutyAssignmentService {
         });
     }
 
-    /** Atomically fills vacant positions on a single flight; rolls back all rows if any item fails. */
+    /**
+     * Atomically adds new active assignments to a single flight without replacing or cancelling existing rows.
+     * Rolls back all rows if any item fails.
+     */
     public BatchAssignmentResult assignBatch(Long flightId, BatchAssignmentRequest request, ExpectedVersion expected) {
         validation.id(flightId);
         validation.request(request);
@@ -82,7 +85,6 @@ public class DutyAssignmentService {
         }
         List<Long> sortedCrewIds = seenCrewIds.stream().sorted().toList();
         return transactions.write(() -> {
-            Instant evaluatedAt = eligibility.now();
             // Global lock hierarchy: sorted distinct crew IDs -> flight -> aircraft.
             Map<Long, Crew> lockedCrew = new HashMap<>(sortedCrewIds.size());
             for (Long crewId : sortedCrewIds) {
@@ -90,6 +92,8 @@ public class DutyAssignmentService {
             }
             Flight flight = lockFlightAndAircraft(flightId);
             ExpectedVersion.check(expected, flight.getId(), flight.getVersion());
+            // Capture the shared evaluation instant only after acquiring all parent locks and checking version.
+            Instant evaluatedAt = eligibility.now();
 
             List<EligibilityDecision> decisions = new ArrayList<>(items.size());
             List<BatchAssignmentRejectedException.ItemFailure> failures = new ArrayList<>();

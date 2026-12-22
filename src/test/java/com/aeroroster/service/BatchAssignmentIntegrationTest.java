@@ -1,5 +1,6 @@
 package com.aeroroster.service;
 
+import com.aeroroster.domain.scheduling.SchedulingReasonCode;
 import com.aeroroster.persistence.entity.AssignmentStatus;
 import com.aeroroster.persistence.entity.CrewRole;
 import com.aeroroster.persistence.entity.FlightStatus;
@@ -8,6 +9,7 @@ import com.aeroroster.persistence.repository.AirportRepository;
 import com.aeroroster.persistence.repository.QualificationRepository;
 import com.aeroroster.service.dto.*;
 import com.aeroroster.service.exception.BatchAssignmentRejectedException;
+import com.aeroroster.service.exception.BusinessConflictException;
 import com.aeroroster.service.exception.InvalidInputException;
 import com.aeroroster.service.exception.ResourceNotFoundException;
 import com.aeroroster.service.exception.StaleVersionException;
@@ -17,10 +19,16 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -43,9 +51,11 @@ class BatchAssignmentIntegrationTest {
     @Autowired AircraftService aircraftService;
     @Autowired FlightService flightService;
     @Autowired QualificationService qualificationService;
+    @Autowired CrewUnavailabilityService unavailabilityService;
     @Autowired AircraftTypeRepository types;
     @Autowired AirportRepository airports;
     @Autowired QualificationRepository qualifications;
+    @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
     @Autowired JsonMapper json;
 
@@ -153,7 +163,7 @@ class BatchAssignmentIntegrationTest {
     }
 
     @Test
-    void rollsBackFirstInsertedRowWhenDatabaseConstraintFailsOnSecondRow() {
+    void rollsBackFirstInsertedRowWhenDatabaseConstraintFailsOnSecondRow() throws Exception {
         Fixture f = createFixture();
         String fn = "t04b_fail_second_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String trg = "trg_" + fn;
@@ -165,15 +175,35 @@ class BatchAssignmentIntegrationTest {
             jdbc.execute("create trigger " + trg + " before insert on duty_assignment "
                     + "for each row execute function " + fn + "()");
 
-            assertThrows(RuntimeException.class, () -> duties.assignBatch(f.flight().id(),
-                    new BatchAssignmentRequest(List.of(
-                            new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
-                            new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
-                    new ExpectedVersion(f.flight().id(), f.flight().version())));
+            BusinessConflictException ex = assertThrows(BusinessConflictException.class,
+                    () -> duties.assignBatch(f.flight().id(),
+                            new BatchAssignmentRequest(List.of(
+                                    new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                                    new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT))),
+                            new ExpectedVersion(f.flight().id(), f.flight().version())));
+            assertFalse(ex instanceof BatchAssignmentRejectedException,
+                    "Expected mid-flush DB constraint failure, not pre-write eligibility rejection");
 
-            // First row (PILOT) must have been completely rolled back.
-            assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
-                    Integer.class, f.flight().id()));
+            boolean found23514 = false;
+            for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+                if (cause instanceof SQLException sql
+                        && "23514".equals(sql.getSQLState())
+                        && sql.getMessage().contains("simulated constraint violation on second row")) {
+                    found23514 = true;
+                    break;
+                }
+            }
+            assertTrue(found23514, "Expected SQLSTATE 23514 with test trigger message in cause chain");
+
+            // Confirm zero rows persisted from a brand-new independent JDBC connection.
+            try (Connection fresh = dataSource.getConnection();
+                 PreparedStatement ps = fresh.prepareStatement("select count(*) from duty_assignment where flight_id = ?")) {
+                ps.setLong(1, f.flight().id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(0, rs.getInt(1), "First row (PILOT) must have been rolled back");
+                }
+            }
         } finally {
             jdbc.execute("drop trigger if exists " + trg + " on duty_assignment");
             jdbc.execute("drop function if exists " + fn + "()");
@@ -304,7 +334,7 @@ class BatchAssignmentIntegrationTest {
             assertEquals(409, stale.statusCode());
             assertEquals("STALE_VERSION", json.readTree(stale.body()).get("code").asString());
 
-            // Policy rejection -> 409 BATCH_ASSIGNMENT_REJECTED with per-item fieldErrors & 0 rows persisted
+            // Policy rejection -> 409 BATCH_ASSIGNMENT_REJECTED with structured failures + fieldErrors + eligibility
             HttpResponse<String> rejected = client.send(HttpRequest.newBuilder(URI.create(url))
                     .header("Content-Type", "application/json")
                     .header("X-Expected-Version", f.flight().id() + ":" + f.flight().version())
@@ -314,6 +344,14 @@ class BatchAssignmentIntegrationTest {
             assertEquals("BATCH_ASSIGNMENT_REJECTED", err.get("code").asString());
             assertEquals(1, err.get("fieldErrors").size());
             assertEquals("assignments[1]", err.get("fieldErrors").get(0).get("field").asString());
+            assertEquals(1, err.get("failures").size());
+            JsonNode failureNode = err.get("failures").get(0);
+            assertEquals(1, failureNode.get("index").asInt());
+            assertEquals(f.unqualCabin().id().longValue(), failureNode.get("crewId").asLong());
+            assertEquals("CABIN_CREW", failureNode.get("assignedRole").asString());
+            assertTrue(failureNode.get("reasons").size() >= 1);
+            assertEquals("MISSING_QUALIFICATION", failureNode.get("reasons").get(0).get("code").asString());
+            assertNotNull(err.get("eligibility"));
             assertEquals(0, jdbc.queryForObject("select count(*) from duty_assignment where flight_id = ?",
                     Integer.class, f.flight().id()));
 
@@ -338,5 +376,112 @@ class BatchAssignmentIntegrationTest {
                     f.pilot().id(), f.copilot().id(), f.cabin1().id(), f.cabin2().id(), f.unqualCabin().id());
             jdbc.update("delete from aircraft where id = ?", f.plane().id());
         }
+    }
+
+    @Test
+    @Transactional
+    void batchCanExceedMinimumCabinCrewStaffingWithTruthfulCoverage() {
+        Fixture f = createFixture();
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        Long cabinQual = qualifications.findByAircraftTypeIdAndRequiredRole(f.typeId(), CrewRole.CABIN_CREW).orElseThrow().getId();
+        CrewView cabin3 = crewService.create(new CrewRequest("Batch Cabin 3", CrewRole.CABIN_CREW, "BTF3-" + tag, 5, "9200000006"));
+        qualificationService.grant(cabin3.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+
+        BatchAssignmentResult result = duties.assignBatch(f.flight().id(),
+                new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(f.pilot().id(), CrewRole.PILOT),
+                        new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.COPILOT),
+                        new BatchAssignmentItemRequest(f.cabin1().id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(f.cabin2().id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(cabin3.id(), CrewRole.CABIN_CREW))),
+                new ExpectedVersion(f.flight().id(), f.flight().version()));
+
+        assertEquals(5, result.assignments().size());
+        assertTrue(result.coverage().minimumStaffingSatisfied());
+        RoleCoverage cabinCov = result.coverage().roles().stream()
+                .filter(r -> r.role() == CrewRole.CABIN_CREW).findFirst().orElseThrow();
+        assertEquals(2, cabinCov.required());
+        assertEquals(3, cabinCov.active());
+        assertEquals(0, cabinCov.missing());
+    }
+
+    @Test
+    @Transactional
+    void batchRejectsKeyEligibilityFailuresAndOversizedRequest() {
+        Fixture f = createFixture();
+        String tag = UUID.randomUUID().toString().substring(0, 6);
+        Long pilotQual = qualifications.findByAircraftTypeIdAndRequiredRole(f.typeId(), CrewRole.PILOT).orElseThrow().getId();
+        Long cabinQual = qualifications.findByAircraftTypeIdAndRequiredRole(f.typeId(), CrewRole.CABIN_CREW).orElseThrow().getId();
+        ExpectedVersion ev = new ExpectedVersion(f.flight().id(), f.flight().version());
+
+        // > 20 items -> InvalidInputException
+        List<BatchAssignmentItemRequest> tooMany = new ArrayList<>();
+        for (int i = 1; i <= 21; i++) {
+            tooMany.add(new BatchAssignmentItemRequest((long) i, CrewRole.CABIN_CREW));
+        }
+        assertThrows(InvalidInputException.class,
+                () -> duties.assignBatch(f.flight().id(), new BatchAssignmentRequest(tooMany), ev));
+
+        // 1. Inactive crew, 2. Role mismatch, 3. Expired qualification, 4. Unavailability
+        CrewView inactive = crewService.create(new CrewRequest("Inactive C", CrewRole.CABIN_CREW, "BI-" + tag, 2, "9200000011"));
+        qualificationService.grant(inactive.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        crewService.setActive(inactive.id(), false);
+
+        CrewView expired = crewService.create(new CrewRequest("Expired C", CrewRole.CABIN_CREW, "BE-" + tag, 2, "9200000012"));
+        qualificationService.grant(expired.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2026, 12, 24)));
+
+        CrewView absent = crewService.create(new CrewRequest("Absent C", CrewRole.CABIN_CREW, "BA-" + tag, 2, "9200000013"));
+        qualificationService.grant(absent.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        unavailabilityService.add(absent.id(), new UnavailabilityRequest(
+                Instant.parse("2026-12-25T07:30:00Z"), Instant.parse("2026-12-25T09:00:00Z"), "Leave"));
+
+        // 5. Overlapping duty, 6. Rest violation, 7. Rolling 24h duty limit
+        AircraftView p2 = aircraftService.register(new AircraftRequest("BP2-" + tag, f.typeId()));
+        AircraftView p3 = aircraftService.register(new AircraftRequest("BP3-" + tag, f.typeId()));
+        AircraftView p4 = aircraftService.register(new AircraftRequest("BP4-" + tag, f.typeId()));
+
+        CrewView overlap = crewService.create(new CrewRequest("Overlap C", CrewRole.CABIN_CREW, "BO-" + tag, 2, "9200000014"));
+        qualificationService.grant(overlap.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        FlightView ovFlight = flightService.create(new FlightRequest("BOV-" + tag, f.del(), f.bom(), p2.id(),
+                Instant.parse("2026-12-25T09:00:00Z"), Instant.parse("2026-12-25T11:00:00Z")));
+        duties.assign(new AssignmentRequest(overlap.id(), ovFlight.id(), CrewRole.CABIN_CREW));
+
+        CrewView restFail = crewService.create(new CrewRequest("Rest C", CrewRole.CABIN_CREW, "BR-" + tag, 2, "9200000015"));
+        qualificationService.grant(restFail.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        FlightView restFlight = flightService.create(new FlightRequest("BRF-" + tag, f.del(), f.bom(), p3.id(),
+                Instant.parse("2026-12-24T19:00:00Z"), Instant.parse("2026-12-24T21:00:00Z")));
+        duties.assign(new AssignmentRequest(restFail.id(), restFlight.id(), CrewRole.CABIN_CREW));
+
+        CrewView limitFail = crewService.create(new CrewRequest("Limit C", CrewRole.CABIN_CREW, "BL-" + tag, 2, "9200000016"));
+        qualificationService.grant(limitFail.id(), new QualificationGrantRequest(cabinQual, LocalDate.of(2027, 12, 31)));
+        FlightView longFlight = flightService.create(new FlightRequest("BLF-" + tag, f.del(), f.bom(), p4.id(),
+                Instant.parse("2026-12-24T14:00:00Z"), Instant.parse("2026-12-24T20:30:00Z")));
+        duties.assign(new AssignmentRequest(limitFail.id(), longFlight.id(), CrewRole.CABIN_CREW));
+
+        // 8. Existing filled cockpit role
+        duties.assign(new AssignmentRequest(f.pilot().id(), f.flight().id(), CrewRole.PILOT));
+        CrewView secondPilot = crewService.create(new CrewRequest("Role/Filled", CrewRole.PILOT, "BSP-" + tag, 6, "9200000017"));
+        qualificationService.grant(secondPilot.id(), new QualificationGrantRequest(pilotQual, LocalDate.of(2027, 12, 31)));
+
+        BatchAssignmentRejectedException ex = assertThrows(BatchAssignmentRejectedException.class,
+                () -> duties.assignBatch(f.flight().id(), new BatchAssignmentRequest(List.of(
+                        new BatchAssignmentItemRequest(inactive.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(f.copilot().id(), CrewRole.CABIN_CREW), // role mismatch
+                        new BatchAssignmentItemRequest(expired.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(absent.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(overlap.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(restFail.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(limitFail.id(), CrewRole.CABIN_CREW),
+                        new BatchAssignmentItemRequest(secondPilot.id(), CrewRole.PILOT))), ev));
+
+        assertEquals(8, ex.getFailures().size());
+        assertTrue(ex.getFailures().get(0).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.CREW_INACTIVE));
+        assertTrue(ex.getFailures().get(1).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.ROLE_MISMATCH));
+        assertTrue(ex.getFailures().get(2).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.QUALIFICATION_EXPIRED));
+        assertTrue(ex.getFailures().get(3).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.CREW_UNAVAILABLE));
+        assertTrue(ex.getFailures().get(4).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.CREW_TIME_CONFLICT));
+        assertTrue(ex.getFailures().get(5).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.INSUFFICIENT_REST));
+        assertTrue(ex.getFailures().get(6).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.ROLLING_24_HOUR_LIMIT));
+        assertTrue(ex.getFailures().get(7).decision().reasons().stream().anyMatch(r -> r.code() == SchedulingReasonCode.FLIGHT_ROLE_FILLED));
     }
 }

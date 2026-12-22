@@ -10,6 +10,9 @@ import com.aeroroster.service.exception.BatchAssignmentRejectedException;
 import com.aeroroster.service.exception.BusinessConflictException;
 import com.aeroroster.support.FixedClockConfiguration;
 import com.aeroroster.support.PostgresTest;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -19,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Import;
@@ -37,6 +41,7 @@ class BatchAssignmentConcurrencyTest {
     @Autowired AircraftTypeRepository types;
     @Autowired AirportRepository airports;
     @Autowired QualificationRepository qualifications;
+    @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
 
     private record Fixture(FlightView flight, CrewView pilot, CrewView copilot, CrewView cabin, AircraftView plane) {}
@@ -297,5 +302,71 @@ class BatchAssignmentConcurrencyTest {
         jdbc.update("delete from flight_audit where flight_id = ? and flight_number = ?",
                 emptyFlight.id(), emptyFlight.flightNumber());
         cleanup(f);
+    }
+
+    @Test
+    void lockOrderAcquiresAscendingCrewIdsBeforeHigherCrewId() throws Exception {
+        Fixture f = createFixture();
+        Long lowerCrewId = Math.min(f.pilot().id(), f.copilot().id());
+        Long higherCrewId = Math.max(f.pilot().id(), f.copilot().id());
+        CrewRole lowerRole = lowerCrewId.equals(f.pilot().id()) ? CrewRole.PILOT : CrewRole.COPILOT;
+        CrewRole higherRole = higherCrewId.equals(f.pilot().id()) ? CrewRole.PILOT : CrewRole.COPILOT;
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (Connection holder = dataSource.getConnection();
+             Connection probe = dataSource.getConnection()) {
+            holder.setAutoCommit(false);
+            try (PreparedStatement lockLower = holder.prepareStatement("select id from crew where id = ? for update")) {
+                lockLower.setLong(1, lowerCrewId);
+                try (ResultSet rs = lockLower.executeQuery()) {
+                    assertTrue(rs.next());
+                }
+            }
+
+            // Submit request in DESCENDING crew ID order: [higherCrewId, lowerCrewId].
+            ExpectedVersion ev = new ExpectedVersion(f.flight().id(), f.flight().version());
+            Future<BatchAssignmentResult> pending = pool.submit(() -> duties.assignBatch(f.flight().id(),
+                    new BatchAssignmentRequest(List.of(
+                            new BatchAssignmentItemRequest(higherCrewId, higherRole),
+                            new BatchAssignmentItemRequest(lowerCrewId, lowerRole))), ev));
+
+            // Wait deterministically until a backend session is blocked on a PostgreSQL Lock wait.
+            boolean sawLockWait = false;
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (System.currentTimeMillis() < deadline) {
+                Integer waiting = jdbc.queryForObject("""
+                        select count(*) from pg_stat_activity
+                        where datname = current_database()
+                          and wait_event_type = 'Lock'
+                          and state = 'active'
+                          and pid <> pg_backend_pid()
+                        """, Integer.class);
+                if (waiting != null && waiting > 0) {
+                    sawLockWait = true;
+                    break;
+                }
+                Thread.sleep(20);
+            }
+            assertTrue(sawLockWait, "Expected assignBatch to block waiting on lowerCrewId row lock");
+
+            // While assignBatch is blocked on lowerCrewId, higherCrewId MUST still be lockable with NOWAIT.
+            probe.setAutoCommit(false);
+            try (PreparedStatement nowaitHigher = probe.prepareStatement("select id from crew where id = ? for update nowait")) {
+                nowaitHigher.setLong(1, higherCrewId);
+                try (ResultSet rs = nowaitHigher.executeQuery()) {
+                    assertTrue(rs.next(), "higherCrewId must not be locked before lowerCrewId");
+                }
+            } finally {
+                probe.rollback();
+            }
+
+            // Release lowerCrewId lock and verify batch completes cleanly.
+            holder.commit();
+            BatchAssignmentResult result = pending.get(15, TimeUnit.SECONDS);
+            assertEquals(2, result.assignments().size());
+        } finally {
+            pool.shutdownNow();
+            cleanup(f);
+        }
     }
 }
