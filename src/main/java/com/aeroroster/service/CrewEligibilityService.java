@@ -63,6 +63,51 @@ public class CrewEligibilityService {
     }
 
     EligibilityDecision evaluate(AssignmentRequest request, Crew member, Flight flight) {
+        return evaluate(request, member, flight, clock.instant());
+    }
+
+    EligibilityDecision evaluate(AssignmentRequest request, Crew member, Flight flight, Instant evaluatedAt) {
+        if (flight == null) {
+            return evaluateWithData(request, member, null, evaluatedAt, null,
+                    List.of(), List.of(), List.of(), 0L, false);
+        }
+        DutyWindow window;
+        Instant from;
+        Instant until;
+        try {
+            window = policy.dutyWindow(flight.getDepartureTime(), flight.getArrivalTime());
+            Duration margin = historyMargin();
+            from = window.start().minus(margin);
+            until = window.end().plus(margin);
+        } catch (DateTimeException | ArithmeticException | IllegalArgumentException exception) {
+            window = null;
+            from = null;
+            until = null;
+        }
+        long activeRoleCount = request.assignedRole() == CrewRole.CABIN_CREW
+                ? 0L
+                : assignments.countByFlightIdAndAssignedRoleAndStatus(
+                        flight.getId(), request.assignedRole(), AssignmentStatus.ACTIVE);
+        boolean duplicateActive = member != null
+                && assignments.existsByCrewIdAndFlightIdAndStatus(member.getId(), flight.getId(), AssignmentStatus.ACTIVE);
+        List<QualificationValidity> held = member == null
+                ? List.of()
+                : qualifications.findValidity(request.crewId(),
+                        flight.getAircraft().getAircraftType().getId(), request.assignedRole());
+        List<DutyWindow> active = (member == null || window == null)
+                ? List.of()
+                : assignments.findActiveWindows(member.getId(), from, until);
+        List<DutyWindow> unavailable = (member == null || window == null)
+                ? List.of()
+                : unavailability.findWindows(member.getId(), window.start(), window.end(), null);
+        return evaluateWithData(request, member, flight, evaluatedAt, window,
+                active, unavailable, held, activeRoleCount, duplicateActive);
+    }
+
+    /** Single shared authoritative evaluator reused by both assignment commits and bulk ranking. */
+    EligibilityDecision evaluateWithData(AssignmentRequest request, Crew member, Flight flight,
+            Instant evaluatedAt, DutyWindow window, List<DutyWindow> active, List<DutyWindow> unavailable,
+            List<QualificationValidity> held, long activeRoleCount, boolean duplicateActive) {
         List<SchedulingReason> reasons = new ArrayList<>();
         if (member == null) {
             reasons.add(reason(CREW_NOT_FOUND, "Crew member was not found"));
@@ -80,49 +125,39 @@ public class CrewEligibilityService {
         }
         if (flight.getStatus() != FlightStatus.SCHEDULED) {
             reasons.add(reason(FLIGHT_NOT_SCHEDULED, "Only scheduled flights can receive assignments"));
-        } else if (!flight.getDepartureTime().isAfter(clock.instant())) {
+        } else if (!flight.getDepartureTime().isAfter(evaluatedAt)) {
             reasons.add(reason(FLIGHT_NOT_SCHEDULED, "New assignments are only allowed before the flight's scheduled departure time"));
         }
         if (!flight.getAircraft().isActive()) {
             reasons.add(reason(AIRCRAFT_INACTIVE, "Aircraft must be active"));
         }
-        if (request.assignedRole() != CrewRole.CABIN_CREW && assignments.countByFlightIdAndAssignedRoleAndStatus(
-                flight.getId(), request.assignedRole(), AssignmentStatus.ACTIVE) > 0) {
+        if (request.assignedRole() != CrewRole.CABIN_CREW && activeRoleCount > 0) {
             reasons.add(reason(FLIGHT_ROLE_FILLED, "Flight already has an active " + request.assignedRole() + " assignment"));
         }
         if (member != null) {
-            checkQualification(request, flight, reasons);
-            if (assignments.existsByCrewIdAndFlightIdAndStatus(member.getId(), flight.getId(), AssignmentStatus.ACTIVE)) {
+            checkQualification(flight, held, reasons);
+            if (duplicateActive) {
                 reasons.add(reason(DUPLICATE_ACTIVE_ASSIGNMENT, "Crew already has an active assignment on this flight"));
             }
         }
-
-        DutyWindow window;
-        Instant from;
-        Instant until;
-        try {
-            window = policy.dutyWindow(flight.getDepartureTime(), flight.getArrivalTime());
-            Duration margin = policy.minimumRest().compareTo(Duration.ofDays(7)) > 0
-                    ? policy.minimumRest() : Duration.ofDays(7);
-            from = window.start().minus(margin);
-            until = window.end().plus(margin);
-        } catch (DateTimeException | ArithmeticException | IllegalArgumentException exception) {
+        if (window == null) {
             reasons.add(reason(INVALID_DUTY_WINDOW, "A valid duty window enclosing the flight could not be calculated"));
             return decision(null, null, reasons);
         }
         DutyLoad load = null;
         if (member != null) {
-            List<DutyWindow> active = assignments.findActiveWindows(member.getId(), from, until);
-            List<DutyWindow> unavailable = unavailability.findWindows(member.getId(), window.start(), window.end(), null);
             load = calculator.assess(window, active);
             reasons.addAll(dutyRules.evaluate(window, active, unavailable, load, policy));
         }
         return decision(window, load, reasons);
     }
 
-    private void checkQualification(AssignmentRequest request, Flight flight, List<SchedulingReason> reasons) {
-        List<QualificationValidity> held = qualifications.findValidity(request.crewId(),
-                flight.getAircraft().getAircraftType().getId(), request.assignedRole());
+    Duration historyMargin() {
+        return policy.minimumRest().compareTo(Duration.ofDays(7)) > 0
+                ? policy.minimumRest() : Duration.ofDays(7);
+    }
+
+    private void checkQualification(Flight flight, List<QualificationValidity> held, List<SchedulingReason> reasons) {
         if (held.isEmpty()) {
             reasons.add(reason(MISSING_QUALIFICATION, "Crew lacks the aircraft-type qualification for the requested role"));
         } else {

@@ -1,6 +1,7 @@
 package com.aeroroster.persistence.repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import com.aeroroster.persistence.entity.*;
@@ -12,6 +13,7 @@ import org.springframework.data.jpa.repository.EntityGraph;
 import java.util.Optional;
 import com.aeroroster.domain.DutyWindow;
 import com.aeroroster.domain.scheduling.AssignmentIdentity;
+import com.aeroroster.domain.scheduling.CrewDutyWindow;
 
 public interface DutyAssignmentRepository extends JpaRepository<DutyAssignment, Long> {
     boolean existsByCrewIdAndFlightIdAndStatus(Long crewId, Long flightId, AssignmentStatus status);
@@ -33,6 +35,32 @@ public interface DutyAssignmentRepository extends JpaRepository<DutyAssignment, 
             """)
     List<DutyWindow> findActiveWindows(@Param("crewId") Long crewId, @Param("start") Instant start,
             @Param("end") Instant end);
+
+    @Query("""
+            select new com.aeroroster.domain.scheduling.CrewDutyWindow(a.crew.id, a.dutyStartTime, a.dutyEndTime)
+            from DutyAssignment a
+            where a.crew.id in :crewIds
+              and a.status = com.aeroroster.persistence.entity.AssignmentStatus.ACTIVE
+              and a.dutyStartTime < :end and a.dutyEndTime > :start
+            order by a.crew.id, a.dutyStartTime, a.id
+            """)
+    List<CrewDutyWindow> findActiveWindowsByCrewIds(@Param("crewIds") Collection<Long> crewIds,
+            @Param("start") Instant start, @Param("end") Instant end);
+
+    @Query("""
+            select a.crew.id from DutyAssignment a
+            where a.flight.id = :flightId
+              and a.status = com.aeroroster.persistence.entity.AssignmentStatus.ACTIVE
+              and a.assignedRole = :role
+            """)
+    List<Long> findActiveCrewIdsByFlightAndRole(@Param("flightId") Long flightId, @Param("role") CrewRole role);
+
+    @Query("""
+            select a.crew.id from DutyAssignment a
+            where a.flight.id = :flightId
+              and a.status = com.aeroroster.persistence.entity.AssignmentStatus.ACTIVE
+            """)
+    List<Long> findActiveCrewIdsByFlight(@Param("flightId") Long flightId);
 
     @Query("""
             select a.assignedRole from DutyAssignment a where a.flight.id = :flightId

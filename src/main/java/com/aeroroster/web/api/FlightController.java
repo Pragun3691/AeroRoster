@@ -1,6 +1,8 @@
 package com.aeroroster.web.api;
 
+import com.aeroroster.persistence.entity.CrewRole;
 import com.aeroroster.persistence.entity.FlightStatus;
+import com.aeroroster.service.CrewCandidateRankingService;
 import com.aeroroster.service.FlightService;
 import com.aeroroster.service.DutyAssignmentService;
 import com.aeroroster.service.dto.*;
@@ -18,10 +20,13 @@ import org.springframework.web.bind.annotation.*;
 public class FlightController {
     private final FlightService flights;
     private final DutyAssignmentService duties;
+    private final CrewCandidateRankingService ranking;
 
-    public FlightController(FlightService flights, DutyAssignmentService duties) {
+    public FlightController(FlightService flights, DutyAssignmentService duties,
+            CrewCandidateRankingService ranking) {
         this.flights = flights;
         this.duties = duties;
+        this.ranking = ranking;
     }
 
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -76,5 +81,11 @@ public class FlightController {
     @GetMapping("/{flightId}/coverage")
     public FlightCrewCoverage coverage(@PathVariable @Positive Long flightId) {
         return duties.coverage(flightId);
+    }
+
+    @GetMapping("/{flightId}/candidates")
+    public CandidateRecommendationsView candidates(@PathVariable @Positive Long flightId,
+            @RequestParam CrewRole role) {
+        return ranking.rankForFlight(flightId, role);
     }
 }

@@ -93,6 +93,8 @@ Tests use separate TEST_DB_* settings and do not inherit DB_* credentials. Run o
 
 ## Frozen API baseline: 1.1.0
 
+> **Additive update (T03B — OpenAPI 1.2.0):** Added read-only `GET /api/v1/flights/{flightId}/candidates?role=PILOT|COPILOT|CABIN_CREW` as the 43rd operation (zero breaking changes to the original 42 v1.1.0 operations). Updated `openapi.json` (`1.2.0`), `docs/API_V1_BASELINE.sha256`, `docs/09_PHASE24_REST_API.md`, and `OpenApiContractTest`.
+
 The authoritative contract is [OpenAPI](../src/main/resources/static/api/v1/openapi.json), with the complete [42-operation table](09_PHASE24_REST_API.md#endpoint-inventory). The checksum in API_V1_BASELINE.sha256 uses UTF-8 with CRLF normalized to LF so Windows/Linux clones agree. OpenApiContractTest compares that digest, mapped paths/methods, record fields, integer widths, enums, schema references and conditional headers. To change a shared contract, obtain Member 1 review and update OpenAPI, the digest, tests and this handoff together. A passing checksum alone is not semantic compatibility review.
 
 No operation paths were added or removed. Request bodies retain their existing editable fields. CrewView, AircraftView, FlightView, CrewQualificationView, UnavailabilityView and AssignmentView add server-managed nonnegative int64 version. Creation and single-resource reads return it, and list/page items include it. Reference resources, eligibility and coverage need no client version. Eligibility reasons remain the enum catalogue documented in Phase 2.3/OpenAPI.
