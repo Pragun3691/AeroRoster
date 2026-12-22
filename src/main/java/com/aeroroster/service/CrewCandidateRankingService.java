@@ -91,7 +91,8 @@ public class CrewCandidateRankingService {
             Instant evaluatedAt = clock.instant();
             Flight flight = flights.findById(flightId)
                     .orElseThrow(() -> new ResourceNotFoundException("Flight was not found"));
-            List<Crew> candidates = crew.findByRole(role);
+            // Only active crew are returned in recommendations; management views and single-crew checks remain unchanged.
+            List<Crew> candidates = crew.findByActiveTrueAndRole(role);
             if (candidates.isEmpty()) {
                 return new CandidateRecommendationsView(flightId, role, flight.getStatus(), evaluatedAt,
                         policy, SchedulingPolicy.NOTICE, 0, 0, List.of(), List.of());

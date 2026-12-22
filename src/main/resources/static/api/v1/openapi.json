@@ -2718,7 +2718,7 @@
           "Flights"
         ],
         "summary": "List explainable ranked crew candidates for a flight and role",
-        "description": "Read-only advisory ranking evaluated at a single UTC instant. Existing hard eligibility checks partition eligible vs ineligible crew; eligible candidates are ordered by lowest existing scheduled rolling 7-day duty load, then rolling 24-hour duty load, then UTC-day duty load, then crew ID ascending. Ineligible candidates are ordered by fewest blocking reasons, then crew ID ascending. Pre-departure rejection reuses FLIGHT_NOT_SCHEDULED. Never reserves or assigns crew.",
+        "description": "Advisory, read-only candidate ranking evaluated at a single UTC instant (evaluatedAt). Does not reserve or assign crew; a subsequent POST /api/v1/assignments revalidates under locks and may return 409 due to concurrency or changed eligibility. Only active crew members matching the requested role are returned. existingDutyLoad excludes the proposed flight; projectedDutyLoad includes it (matching EligibilityDecision.dutyLoad). Eligible candidates are ordered by lowest existingDutyLoad.maximumRolling7Days, then maximumRolling24Hours, then maximumUtcDay, then crewId ascending. Ineligible active candidates are returned separately, ordered by fewest blocking reasons, then crewId ascending. Pre-departure rejection reuses FLIGHT_NOT_SCHEDULED. This GET endpoint returns 200/400/403/404 only.",
         "parameters": [
           {
             "name": "flightId",

@@ -3,7 +3,7 @@
 AeroRoster is an enterprise-grade full-stack airline operations and duty roster scheduling system designed to manage airports, aircraft fleets, flight crew profiles, type qualifications, flight schedules, crew unavailability, and duty assignments. The application enforces aviation scheduling constraints—including aircraft type qualifications, mandatory rest periods, maximum duty durations, and overlap prevention—using transactional locking and optimistic concurrency controls.
 
 - **Source DBMS Project:** https://github.com/Pragun3691/airline-crew-dbms
-- **API Version:** 1.1.0 frozen contract (42 operations across `/api/v1`)
+- **API Version:** 1.2.0 contract (43 operations across `/api/v1`)
 - **Architecture Baseline:** Spring Boot 4.1.2 REST API + React 18 SPA + PostgreSQL 17 + Flyway
 
 ---
@@ -30,7 +30,7 @@ AeroRoster solves the complex logistical challenge of airline crew scheduling by
 - **Flyway 12.4.0** — Versioned database schema migrations (`V1`, `V2`, `V3`).
 - **Hibernate / JPA** — Object-relational mapping with optimistic locking (`@Version`).
 - **OpenAPI 3.0 / Swagger** — Frozen API specification at `src/main/resources/static/api/v1/openapi.json` with local documentation viewer at `/api-docs/index.html`.
-- **JUnit 5 / MockMvc** — Automated backend test suite (unit, integration, concurrency, security). Latest verified local baseline (`feature/T02-correctness-security`): 209/209 passed on isolated `aeroroster_test` (210 with post-departure cancellation regression test).
+- **JUnit 5 / MockMvc** — Automated backend test suite (unit, integration, concurrency, security). Latest verified local baseline (`feature/T03-explainable-crew-ranking`): 221/221 passed on isolated `aeroroster_test`.
 
 ### Frontend
 - **React 18** — Component-based Single Page Application.
@@ -252,7 +252,7 @@ Requires the `aeroroster_test` database to exist.
 ```powershell
 mvn test
 ```
-- **Total Backend Tests:** 203 passing tests.
+- **Total Backend Tests:** 221 passing tests.
 - **Coverage Areas:** Domain rules (`DutyRulesTest`, `SchedulingPolicyTest`), Persistence (`PersistenceIntegrationTest`), Service layer (`CoreServicesIntegrationTest`, `SchedulingIntegrationTest`), REST API (`ApiControllerTest`, `ApiIntegrationTest`), Concurrency (`AssignmentConcurrencyIntegrationTest`, `OptimisticConcurrencyHttpTest`), Security (`LocalApiSecurityRegressionTest`), and Workflow (`FlightCrewAssignmentWorkflowTest`).
 
 ### Frontend Test Suite (Vitest + React Testing Library)
@@ -296,7 +296,7 @@ AeroRoster/
 ├── .gitignore                            # Version control exclusion rules
 ├── docs/                                 # Complete architecture & design specifications
 │   ├── 01_SCOPE.md to 25_*.md            # Detailed milestone specifications
-│   └── API_V1_BASELINE.sha256            # Frozen OpenAPI 1.1.0 checksum
+│   └── API_V1_BASELINE.sha256            # OpenAPI 1.2.0 contract checksum
 ├── src/
 │   ├── main/
 │   │   ├── java/com/aeroroster/          # Backend controllers, services, entities, DTOs
@@ -305,7 +305,7 @@ AeroRoster/
 │   │       ├── db/migration/             # Flyway SQL migrations (V1, V2, V3)
 │   │       └── static/                   # OpenAPI specs and Swagger UI assets
 │   └── test/
-│       └── java/com/aeroroster/          # 203 backend automated tests
+│       └── java/com/aeroroster/          # 221 backend automated tests
 ├── frontend/
 │   ├── package.json                      # Frontend dependencies and scripts
 │   ├── vite.config.ts                    # Vite build configuration

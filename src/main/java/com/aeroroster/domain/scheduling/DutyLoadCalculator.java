@@ -32,6 +32,10 @@ public class DutyLoadCalculator {
 
     private Duration maximumRolling(List<DutyWindow> duties, DutyWindow proposed, Duration period) {
         Set<Instant> starts = new HashSet<>();
+        // Always include the compact search-domain endpoints [proposed.start - period, proposed.end].
+        // When proposed is excluded (assessExisting), duty breakpoints alone can omit boundary peaks.
+        starts.add(proposed.start().minus(period));
+        starts.add(proposed.end());
         for (DutyWindow duty : duties) {
             // Load is piecewise linear. Its slope changes only at these four boundaries.
             starts.add(duty.start());
