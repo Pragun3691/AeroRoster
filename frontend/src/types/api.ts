@@ -1,6 +1,6 @@
 /** Existing demo UI enum; deliberately retained until a later API migration maps it. */
 export type CrewRole = 'PILOT' | 'CO_PILOT' | 'CABIN_CREW'
-/** OpenAPI 1.2.0 enum used by API service contracts. */
+/** OpenAPI 1.3.0 enum used by API service contracts. */
 export type BackendCrewRole = 'PILOT' | 'COPILOT' | 'CABIN_CREW'
 export type FlightStatus = 'SCHEDULED' | 'COMPLETED' | 'CANCELLED'
 export type AssignmentStatus = 'ACTIVE' | 'CANCELLED'
@@ -8,7 +8,8 @@ export type SchedulingReasonCode = 'CREW_NOT_FOUND' | 'FLIGHT_NOT_FOUND' | 'CREW
 export interface VersionedResource { id: number; version: number }
 export interface PageResponse<T> { items: T[]; page: number; size: number; totalElements: number; totalPages: number; first: boolean; last: boolean }
 export interface ApiFieldError { field: string; message: string }
-export interface ApiError { code: string; message: string; timestamp: string; path: string; fieldErrors: ApiFieldError[]; eligibility: EligibilityDecision | null }
+export interface ApiBatchFailure { index: number; crewId: number; assignedRole: BackendCrewRole; reasons: SchedulingReason[] }
+export interface ApiError { code: string; message: string; timestamp: string; path: string; fieldErrors: ApiFieldError[]; eligibility: EligibilityDecision | null; failures?: ApiBatchFailure[] | null }
 export interface CrewRequest { name: string; role: BackendCrewRole; licenseNo: string; experienceYears: number; contactNo: string }
 export interface CrewView extends VersionedResource { name: string; role: BackendCrewRole; licenseNo: string; experienceYears: number; contactNo: string; active: boolean }
 export interface AircraftRequest { registration: string; aircraftTypeId: number }
@@ -33,6 +34,9 @@ export interface FlightCrewCoverage { flightId: number; flightStatus: FlightStat
 export interface CandidateCrewSummary { crewId: number; name: string; licenseNo: string; role: BackendCrewRole; active: boolean; experienceYears: number }
 export interface CrewCandidateRecommendation { crew: CandidateCrewSummary; eligible: boolean; rank: number | null; dutyWindow: DutyWindow | null; existingDutyLoad: DutyLoad | null; projectedDutyLoad: DutyLoad | null; reasons: SchedulingReason[]; explanation: string }
 export interface CandidateRecommendationsView { flightId: number; role: BackendCrewRole; flightStatus: FlightStatus; evaluatedAt: string; policy: SchedulingPolicy; policyNotice: string; eligibleCount: number; ineligibleCount: number; eligibleCandidates: CrewCandidateRecommendation[]; ineligibleCandidates: CrewCandidateRecommendation[] }
+export interface BatchAssignmentItemRequest { crewId: number; assignedRole: BackendCrewRole }
+export interface BatchAssignmentRequest { assignments: BatchAssignmentItemRequest[] }
+export interface BatchAssignmentResult { flightId: number; flightStatus: FlightStatus; evaluatedAt: string; assignments: AssignmentView[]; coverage: FlightCrewCoverage; policyNotice: string }
 export interface UnavailabilityRequest { startTime: string; endTime: string; reason: string }
 export interface UnavailabilityView extends VersionedResource { crewId: number; startTime: string; endTime: string; reason: string }
 export interface UnavailabilityConflictView { conflicts: boolean }

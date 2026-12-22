@@ -41,11 +41,14 @@ class FreshMigrationVerificationTest {
                 connection.setSchema(schema);
                 Flyway flyway = Flyway.configure().dataSource(scoped).defaultSchema(schema).schemas(schema)
                         .createSchemas(false).load();
-                assertEquals(3, flyway.migrate().migrationsExecuted);
+                assertEquals(4, flyway.migrate().migrationsExecuted);
                 flyway.validate();
                 connection.setSchema(schema);
-                assertEquals(List.of("1", "2", "3"), sql.queryForList(
+                assertEquals(List.of("1", "2", "3", "4"), sql.queryForList(
                         "select version from flyway_schema_history where success and version is not null order by installed_rank", String.class));
+                assertEquals(1, sql.queryForObject(
+                        "select count(*) from pg_indexes where schemaname = ? and indexname = 'uq_active_flight_cockpit_role'",
+                        Integer.class, schema));
                 SEEDS.forEach((table, count) -> assertEquals(count,
                         sql.queryForObject("select count(*) from " + table, Integer.class), table));
                 for (String table : List.of("crew", "aircraft", "flight", "crew_qualification", "crew_unavailability", "duty_assignment")) {

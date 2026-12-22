@@ -62,6 +62,10 @@ public class CrewEligibilityService {
                 flights.findById(request.flightId()).orElse(null)));
     }
 
+    Instant now() {
+        return clock.instant();
+    }
+
     EligibilityDecision evaluate(AssignmentRequest request, Crew member, Flight flight) {
         return evaluate(request, member, flight, clock.instant());
     }

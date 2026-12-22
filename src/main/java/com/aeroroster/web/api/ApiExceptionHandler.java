@@ -1,6 +1,7 @@
 package com.aeroroster.web.api;
 
 import com.aeroroster.service.exception.*;
+import com.aeroroster.web.api.dto.ApiBatchFailure;
 import com.aeroroster.web.api.dto.ApiError;
 import com.aeroroster.web.api.dto.ApiFieldError;
 import jakarta.servlet.http.HttpServletRequest;
@@ -96,6 +97,26 @@ public class ApiExceptionHandler {
     @ExceptionHandler(NoResourceFoundException.class)
     public ResponseEntity<ApiError> unknownRoute(HttpServletRequest request) {
         return errors.response(HttpStatus.NOT_FOUND, "NOT_FOUND", "Resource was not found", request, List.of(), null);
+    }
+
+    @ExceptionHandler(BatchAssignmentRejectedException.class)
+    public ResponseEntity<ApiError> batchAssignment(BatchAssignmentRejectedException exception, HttpServletRequest request) {
+        List<ApiFieldError> details = exception.getFailures().stream()
+                .map(failure -> new ApiFieldError(
+                        "assignments[" + failure.index() + "]",
+                        "crewId=" + failure.crewId() + ", role=" + failure.assignedRole() + ": "
+                                + failure.decision().reasons().stream()
+                                        .map(reason -> reason.code() + " - " + reason.explanation())
+                                        .collect(java.util.stream.Collectors.joining("; "))))
+                .toList();
+        List<ApiBatchFailure> structured = exception.getFailures().stream()
+                .map(failure -> new ApiBatchFailure(
+                        failure.index(), failure.crewId(), failure.assignedRole(), failure.decision().reasons()))
+                .toList();
+        return errors.response(HttpStatus.CONFLICT, "BATCH_ASSIGNMENT_REJECTED",
+                exception.getMessage(), request, details,
+                exception.getFailures().isEmpty() ? null : exception.getFailures().getFirst().decision(),
+                structured);
     }
 
     @ExceptionHandler(AssignmentRejectedException.class)

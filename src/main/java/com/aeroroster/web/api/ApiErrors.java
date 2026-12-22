@@ -1,6 +1,7 @@
 package com.aeroroster.web.api;
 
 import com.aeroroster.service.dto.EligibilityDecision;
+import com.aeroroster.web.api.dto.ApiBatchFailure;
 import com.aeroroster.web.api.dto.ApiError;
 import com.aeroroster.web.api.dto.ApiFieldError;
 import jakarta.servlet.http.HttpServletRequest;
@@ -21,12 +22,24 @@ public class ApiErrors {
 
     ApiError body(String code, String message, HttpServletRequest request, List<ApiFieldError> fields,
             EligibilityDecision eligibility) {
-        return new ApiError(code, message, clock.instant(), request.getRequestURI(), List.copyOf(fields), eligibility);
+        return new ApiError(code, message, clock.instant(), request.getRequestURI(), List.copyOf(fields), eligibility, null);
+    }
+
+    ApiError body(String code, String message, HttpServletRequest request, List<ApiFieldError> fields,
+            EligibilityDecision eligibility, List<ApiBatchFailure> failures) {
+        return new ApiError(code, message, clock.instant(), request.getRequestURI(), List.copyOf(fields), eligibility,
+                failures == null ? null : List.copyOf(failures));
     }
 
     ResponseEntity<ApiError> response(HttpStatus status, String code, String message, HttpServletRequest request,
             List<ApiFieldError> fields, EligibilityDecision eligibility) {
         return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON)
                 .body(body(code, message, request, fields, eligibility));
+    }
+
+    ResponseEntity<ApiError> response(HttpStatus status, String code, String message, HttpServletRequest request,
+            List<ApiFieldError> fields, EligibilityDecision eligibility, List<ApiBatchFailure> failures) {
+        return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON)
+                .body(body(code, message, request, fields, eligibility, failures));
     }
 }

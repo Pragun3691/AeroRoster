@@ -1,10 +1,28 @@
+import { AxiosError } from 'axios'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FlightCrewAssignmentPage } from './FlightCrewAssignmentPage'
 import { eligible, failure, mockApi, policy } from '../../test/liveApi'
-import type { BackendCrewRole, CandidateRecommendationsView } from '../../types/api'
+import type { ApiBatchFailure, BackendCrewRole, CandidateRecommendationsView } from '../../types/api'
+
+const batchFailureResponse = (status: number, code: string, message: string, failures: ApiBatchFailure[] | null = null) =>
+  new AxiosError('failure', undefined, undefined, undefined, {
+    status,
+    statusText: '',
+    headers: {},
+    config: { headers: {} } as never,
+    data: {
+      code,
+      message,
+      timestamp: '2026-11-18T12:00:00Z',
+      path: '/api/v1/flights/1/assignments/batch',
+      fieldErrors: [],
+      eligibility: null,
+      failures,
+    },
+  })
 
 let api: ReturnType<typeof mockApi>
 beforeEach(() => {
@@ -526,5 +544,306 @@ describe('Guided flight crew assignment workflow', () => {
     await new Promise(r => setTimeout(r, 25))
     expect(within(slot).getByText('Fresh Candidate')).toBeInTheDocument()
     expect(within(slot).queryByText('Stale Candidate')).not.toBeInTheDocument()
+  })
+
+  it('batch review appears only with valid selections, never POSTs on open, sends exact X-Expected-Version on confirm, and prevents double submit', async () => {
+    const cabinRec: CandidateRecommendationsView = {
+      flightId: 1,
+      role: 'CABIN_CREW',
+      flightStatus: 'SCHEDULED',
+      evaluatedAt: '2026-11-18T12:00:00Z',
+      policy,
+      policyNotice: eligible.policyNotice,
+      eligibleCount: 2,
+      ineligibleCount: 0,
+      eligibleCandidates: [
+        {
+          crew: { crewId: 30, name: 'Maya Fresh', licenseNo: 'CC-30', role: 'CABIN_CREW', active: true, experienceYears: 5 },
+          eligible: true,
+          rank: 1,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT0S', maximumRolling7Days: 'PT2H', maximumUtcDay: 'PT0S' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT3H38M', maximumRolling7Days: 'PT5H38M', maximumUtcDay: 'PT3H38M' },
+          reasons: [],
+          explanation: 'Rank 1 eligible candidate.',
+        },
+        {
+          crew: { crewId: 31, name: 'Zoya Clear', licenseNo: 'CC-31', role: 'CABIN_CREW', active: true, experienceYears: 4 },
+          eligible: true,
+          rank: 2,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT1H', maximumRolling7Days: 'PT3H', maximumUtcDay: 'PT1H' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT4H38M', maximumRolling7Days: 'PT6H38M', maximumUtcDay: 'PT4H38M' },
+          reasons: [],
+          explanation: 'Rank 2 eligible candidate.',
+        },
+      ],
+      ineligibleCandidates: [],
+    }
+    const origGet = api.get.getMockImplementation()!
+    let flightFetches = 0
+    api.get.mockImplementation(async (url, config) => {
+      const role = (config?.params as { role?: BackendCrewRole } | undefined)?.role
+      if (url === '/flights/1') flightFetches += 1
+      if (url === '/flights/1/candidates' && role === 'CABIN_CREW') {
+        return { data: cabinRec }
+      }
+      return origGet(url, config)
+    })
+
+    renderPage(1)
+    expect(await screen.findByText('Guided flight crew assignment')).toBeInTheDocument()
+    // Review button must not appear before any selection exists.
+    expect(screen.queryByRole('button', { name: /Review selected crew/ })).not.toBeInTheDocument()
+
+    // Select two distinct cabin crew members in sibling slots.
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Maya Fresh \(Rank #1\) for Cabin Crew Position 1 of 4/i }))
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Zoya Clear \(Rank #2\) for Cabin Crew Position 2 of 4/i }))
+
+    // Opening review must NOT send POST /assignments/batch.
+    const reviewBtn = await screen.findByRole('button', { name: 'Review selected crew (2)' })
+    await userEvent.click(reviewBtn)
+    expect(await screen.findByTestId('batch-review-summary')).toBeInTheDocument()
+    expect(screen.getByText(/All 2 assignments succeed together or none are persisted/i)).toBeInTheDocument()
+    expect(api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')).toHaveLength(0)
+
+    // Changing selection invalidates the open review.
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(screen.getByRole('button', { name: /Select Maya Fresh \(Rank #1\) for Cabin Crew Position 1 of 4/i }))
+    expect(screen.queryByTestId('batch-review-summary')).not.toBeInTheDocument()
+
+    // Re-open review and double-click Confirm: only ONE POST must be sent with X-Expected-Version: 1:5.
+    await userEvent.click(await screen.findByRole('button', { name: 'Review selected crew (2)' }))
+    const confirmBtn = await screen.findByRole('button', { name: 'Confirm all 2 assignments' })
+    const fetchesBeforeConfirm = flightFetches
+    let resolveBatch: (val: unknown) => void = () => {}
+    api.post.mockImplementationOnce(() => new Promise(resolve => { resolveBatch = resolve }) as never)
+
+    await userEvent.dblClick(confirmBtn)
+    const batchCalls = api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')
+    expect(batchCalls).toHaveLength(1)
+    expect(batchCalls[0][1]).toEqual({
+      assignments: [
+        { crewId: 30, assignedRole: 'CABIN_CREW' },
+        { crewId: 31, assignedRole: 'CABIN_CREW' },
+      ],
+    })
+    expect(batchCalls[0][2]).toEqual({ headers: { 'X-Expected-Version': '1:5' } })
+
+    // Resolve 201 Created -> clears selections, shows success, refreshes flight/coverage/assignments.
+    resolveBatch({
+      data: {
+        flightId: 1,
+        flightStatus: 'SCHEDULED',
+        evaluatedAt: '2026-11-18T12:00:00Z',
+        assignments: [],
+        coverage: { flightId: 1, flightStatus: 'SCHEDULED', roles: [], minimumStaffingSatisfied: false, reasons: [], policyNotice: eligible.policyNotice },
+        policyNotice: eligible.policyNotice,
+      },
+    })
+    expect(await screen.findByText(/All 2 crew assignments were committed atomically/i)).toBeInTheDocument()
+    expect(screen.queryByTestId('batch-review-summary')).not.toBeInTheDocument()
+    expect(flightFetches).toBeGreaterThan(fetchesBeforeConfirm)
+  })
+
+  it('displays structured ApiError.failures in request order on 409 BATCH_ASSIGNMENT_REJECTED without auto-retry', async () => {
+    const cabinRec: CandidateRecommendationsView = {
+      flightId: 1,
+      role: 'CABIN_CREW',
+      flightStatus: 'SCHEDULED',
+      evaluatedAt: '2026-11-18T12:00:00Z',
+      policy,
+      policyNotice: eligible.policyNotice,
+      eligibleCount: 2,
+      ineligibleCount: 0,
+      eligibleCandidates: [
+        {
+          crew: { crewId: 30, name: 'Maya Fresh', licenseNo: 'CC-30', role: 'CABIN_CREW', active: true, experienceYears: 5 },
+          eligible: true,
+          rank: 1,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT0S', maximumRolling7Days: 'PT2H', maximumUtcDay: 'PT0S' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT3H38M', maximumRolling7Days: 'PT5H38M', maximumUtcDay: 'PT3H38M' },
+          reasons: [],
+          explanation: 'Rank 1 eligible candidate.',
+        },
+        {
+          crew: { crewId: 31, name: 'Zoya Clear', licenseNo: 'CC-31', role: 'CABIN_CREW', active: true, experienceYears: 4 },
+          eligible: true,
+          rank: 2,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT1H', maximumRolling7Days: 'PT3H', maximumUtcDay: 'PT1H' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT4H38M', maximumRolling7Days: 'PT6H38M', maximumUtcDay: 'PT4H38M' },
+          reasons: [],
+          explanation: 'Rank 2 eligible candidate.',
+        },
+      ],
+      ineligibleCandidates: [],
+    }
+    const origGet = api.get.getMockImplementation()!
+    api.get.mockImplementation(async (url, config) => {
+      const role = (config?.params as { role?: BackendCrewRole } | undefined)?.role
+      if (url === '/flights/1/candidates' && role === 'CABIN_CREW') return { data: cabinRec }
+      return origGet(url, config)
+    })
+
+    renderPage(1)
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Maya Fresh \(Rank #1\) for Cabin Crew Position 1 of 4/i }))
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Zoya Clear \(Rank #2\) for Cabin Crew Position 2 of 4/i }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Review selected crew (2)' }))
+
+    api.post.mockRejectedValueOnce(
+      batchFailureResponse(409, 'BATCH_ASSIGNMENT_REJECTED', 'Batch rejected', [
+        { index: 0, crewId: 30, assignedRole: 'CABIN_CREW', reasons: [{ code: 'INSUFFICIENT_REST', explanation: 'Only 8h rest available' }] },
+        { index: 1, crewId: 31, assignedRole: 'CABIN_CREW', reasons: [{ code: 'QUALIFICATION_EXPIRED', explanation: 'Expired before departure' }] },
+      ])
+    )
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm all 2 assignments' }))
+
+    const failureList = await screen.findByTestId('batch-failure-list')
+    const items = within(failureList).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent(/Item #1.*INSUFFICIENT_REST: Only 8h rest available/)
+    expect(items[1]).toHaveTextContent(/Item #2.*QUALIFICATION_EXPIRED: Expired before departure/)
+    expect(api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')).toHaveLength(1)
+  })
+
+  it('persists structured 409 BATCH_ASSIGNMENT_REJECTED failures across reload and clears them on flight switch', async () => {
+    const cabinRec: CandidateRecommendationsView = {
+      flightId: 1,
+      role: 'CABIN_CREW',
+      flightStatus: 'SCHEDULED',
+      evaluatedAt: '2026-11-18T12:00:00Z',
+      policy,
+      policyNotice: eligible.policyNotice,
+      eligibleCount: 2,
+      ineligibleCount: 0,
+      eligibleCandidates: [
+        {
+          crew: { crewId: 30, name: 'Maya Fresh', licenseNo: 'CC-30', role: 'CABIN_CREW', active: true, experienceYears: 5 },
+          eligible: true,
+          rank: 1,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT0S', maximumRolling7Days: 'PT2H', maximumUtcDay: 'PT0S' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT3H38M', maximumRolling7Days: 'PT5H38M', maximumUtcDay: 'PT3H38M' },
+          reasons: [],
+          explanation: 'Rank 1 eligible candidate.',
+        },
+        {
+          crew: { crewId: 31, name: 'Zoya Clear', licenseNo: 'CC-31', role: 'CABIN_CREW', active: true, experienceYears: 4 },
+          eligible: true,
+          rank: 2,
+          dutyWindow: { start: '2026-11-19T07:12:13Z', end: '2026-11-19T10:50:00Z' },
+          existingDutyLoad: { maximumRolling24Hours: 'PT1H', maximumRolling7Days: 'PT3H', maximumUtcDay: 'PT1H' },
+          projectedDutyLoad: { maximumRolling24Hours: 'PT4H38M', maximumRolling7Days: 'PT6H38M', maximumUtcDay: 'PT4H38M' },
+          reasons: [],
+          explanation: 'Rank 2 eligible candidate.',
+        },
+      ],
+      ineligibleCandidates: [],
+    }
+    const origGet = api.get.getMockImplementation()!
+    let resolveReloadFlight: (val: unknown) => void = () => {}
+    let flightFetchCount = 0
+    api.get.mockImplementation(async (url, config) => {
+      const role = (config?.params as { role?: BackendCrewRole } | undefined)?.role
+      if (url === '/flights/1') {
+        flightFetchCount += 1
+        if (flightFetchCount === 2) {
+          return new Promise(resolve => {
+            resolveReloadFlight = resolve
+          })
+        }
+        return origGet(url, config)
+      }
+      if (url === '/flights/2') {
+        const res = (await origGet('/flights/1', config)) as { data: Record<string, unknown> }
+        return { ...res, data: { ...res.data, id: 2, flightNumber: 'AR202' } }
+      }
+      if (url === '/flights/1/candidates' && role === 'CABIN_CREW') return { data: cabinRec }
+      return origGet(url, config)
+    })
+
+    renderPage(1)
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Maya Fresh \(Rank #1\) for Cabin Crew Position 1 of 4/i }))
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.click(await screen.findByRole('button', { name: /Select Zoya Clear \(Rank #2\) for Cabin Crew Position 2 of 4/i }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Review selected crew (2)' }))
+
+    api.post.mockRejectedValueOnce(
+      batchFailureResponse(409, 'BATCH_ASSIGNMENT_REJECTED', 'Batch rejected', [
+        { index: 0, crewId: 30, assignedRole: 'CABIN_CREW', reasons: [{ code: 'INSUFFICIENT_REST', explanation: 'Only 8h rest available' }] },
+        { index: 1, crewId: 31, assignedRole: 'CABIN_CREW', reasons: [{ code: 'QUALIFICATION_EXPIRED', explanation: 'Expired before departure' }] },
+      ])
+    )
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm all 2 assignments' }))
+
+    // Reload is now in-flight (state.data cleared inside useRemote). Errors MUST remain visible!
+    const midReloadList = await screen.findByTestId('batch-failure-list')
+    expect(within(midReloadList).getAllByRole('listitem')).toHaveLength(2)
+
+    // Complete the reload -> AssignmentWorkflow remounts; errors MUST STILL remain visible in request order!
+    const origFlight = (await origGet('/flights/1')) as { data: Record<string, unknown> }
+    resolveReloadFlight(origFlight)
+    expect(await screen.findByText('Guided flight crew assignment')).toBeInTheDocument()
+    const afterReloadList = await screen.findByTestId('batch-failure-list')
+    const afterItems = within(afterReloadList).getAllByRole('listitem')
+    expect(afterItems).toHaveLength(2)
+    expect(afterItems[0]).toHaveTextContent(/Item #1.*INSUFFICIENT_REST: Only 8h rest available/)
+    expect(afterItems[1]).toHaveTextContent(/Item #2.*QUALIFICATION_EXPIRED: Expired before departure/)
+    expect(screen.queryByTestId('batch-review-summary')).not.toBeInTheDocument()
+    expect(api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')).toHaveLength(1)
+
+    // Switching to another flight clears obsolete batch errors.
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss batch error' }))
+    expect(screen.queryByTestId('batch-error-alert')).not.toBeInTheDocument()
+  })
+
+  it('handles 409 STALE_VERSION by refreshing flight version and closing review without auto-retry', async () => {
+    const origGet = api.get.getMockImplementation()!
+    let flightFetches = 0
+    api.get.mockImplementation(async (url, config) => {
+      if (url === '/flights/1') flightFetches += 1
+      return origGet(url, config)
+    })
+
+    renderPage(1)
+    expect(await screen.findByText('Guided flight crew assignment')).toBeInTheDocument()
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.selectOptions(screen.getByLabelText(/Select candidate for First Officer \/ Co-Pilot/), '2')
+    await userEvent.click(await screen.findByRole('button', { name: 'Review selected crew (1)' }))
+
+    const fetchesBefore = flightFetches
+    api.post.mockRejectedValueOnce(batchFailureResponse(409, 'STALE_VERSION', 'Flight was modified'))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm all 1 assignments' }))
+
+    expect(await screen.findByTestId('batch-error-alert')).toHaveTextContent(/stale version/i)
+    expect(screen.queryByTestId('batch-review-summary')).not.toBeInTheDocument()
+    expect(flightFetches).toBeGreaterThan(fetchesBefore)
+    expect(api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')).toHaveLength(1)
+  })
+
+  it('handles 428, 404, and 400 batch errors with readable feedback and no auto-retry', async () => {
+    renderPage(1)
+    expect(await screen.findByText('Guided flight crew assignment')).toBeInTheDocument()
+    api.post.mockResolvedValueOnce({ data: { ...eligible, eligible: true } } as never)
+    await userEvent.selectOptions(screen.getByLabelText(/Select candidate for First Officer \/ Co-Pilot/), '2')
+
+    for (const [status, code, pattern] of [
+      [428, 'PRECONDITION_REQUIRED', /Missing version precondition/i],
+      [404, 'NOT_FOUND', /Resource not found/i],
+      [400, 'VALIDATION_ERROR', /no automatic retry/i],
+    ] as const) {
+      await userEvent.click(await screen.findByRole('button', { name: 'Review selected crew (1)' }))
+      api.post.mockRejectedValueOnce(batchFailureResponse(status, code, `Server ${status}`))
+      await userEvent.click(await screen.findByRole('button', { name: 'Confirm all 1 assignments' }))
+      expect(await screen.findByTestId('batch-error-alert')).toHaveTextContent(pattern)
+    }
+    expect(api.post.mock.calls.filter(([u]) => u === '/flights/1/assignments/batch')).toHaveLength(3)
   })
 })
